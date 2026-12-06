@@ -6,7 +6,8 @@ so every commit names its upstream source). The only other additions are this fi
 build tooling under `.daroja/` (payload build and pack, not part of the shipped code) plus
 `.github/workflows/daroja-release.yml` (test, build, keyless cosign signature, release).
 
-- Release stamp: `2026.1202.0+daroja.1` (set in `cli/package.json` at package time only).
+- Release stamp: `2026.1202.0+daroja.1` (set in `cli/package.json` and `server/package.json` at
+  package time only; the build also records the commit in `server/dist/build-info.json`).
 - Approval: board 304cfece (2026-12-05), phase 2 on test and head only. Prod needs a separate board approval.
 - Stop rule: when an upstream **stable** release contains every patch below, the fork
   stops and we return to npm (weekly check, DAR-656).
@@ -28,3 +29,9 @@ PRs' own counts (+297/−8 and +54/−1). Both applied with no conflicts.
 2. Cherry-pick with `-x` onto the upstream stable tag. Do not rewrite the change.
 3. Bump the stamp (`+daroja.<n+1>`) and add a row. When upstream ships a patch in a
    stable release, drop the row and rebase onto that release.
+4. **Patches carry no database migrations.** A patch must not add or change anything under
+   `packages/db/src/migrations/` or any other schema migration. paperclip-ops allows a move
+   from `+daroja.n` to `+daroja.(n-1)` and back to npm at the same base, and that is only safe
+   when every build on one base has the same schema. An upstream fix that needs a migration
+   waits for the upstream release that contains it. Check before tagging:
+   `git diff --stat v<base> HEAD -- packages/db` must be empty.
