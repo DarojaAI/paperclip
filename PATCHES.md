@@ -2,7 +2,9 @@
 
 This branch is upstream `paperclipai/paperclip` **v2026.1202.0** (latest stable on
 2026-12-06) plus the patches below, cherry-picked unchanged (`git cherry-pick -x`,
-so every commit names its upstream source). Nothing else differs from the tag.
+so every commit names its upstream source). The only other additions are this file and
+build tooling under `.daroja/` (payload build and pack, not part of the shipped code) plus
+`.github/workflows/daroja-release.yml` (test, build, keyless cosign signature, release).
 
 - Release stamp: `2026.1202.0+daroja.1` (set in `cli/package.json` at package time only).
 - Approval: board 304cfece (2026-12-05), phase 2 on test and head only. Prod needs a separate board approval.
