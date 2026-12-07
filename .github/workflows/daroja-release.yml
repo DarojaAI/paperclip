@@ -33,6 +33,9 @@ jobs:
         with: { persist-credentials: false }
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with: { node-version: "24" }
+      # Upstream's tests read upstream's workflow files. They are parked where GitHub
+      # never runs them; this puts them back in this job's checkout only.
+      - run: cp .github/upstream-workflows/*.yml .github/workflows/
       - run: corepack enable pnpm && pnpm install --frozen-lockfile
       - run: pnpm run test:run:${{ matrix.mode }}
   release:
