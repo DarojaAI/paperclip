@@ -1,0 +1,98 @@
+# Reference copy. Belongs in DarojaAI/paperclip-release at .github/workflows/daroja-release.yml.
+# The install side (paperclip-ops scripts/install/paperclip.sh) trusts ONLY this file's
+# keyless signature, for the exact commit pinned in config/paperclip-version.<env>.
+# A human must commit it the first time: the agent GitHub App has no `workflows`
+# permission (DAR-689). Later agent pushes (patches, PATCHES.md, .daroja/) touch no
+# workflow file.
+name: daroja-release
+# Only this workflow may run in the fork: disable Actions for every other workflow in the
+# fork's settings (upstream docker.yml also fires on `v*`; DAR-867).
+on:
+  push:
+    # A push to a fork release branch runs the test job only (DAR-983): the board's first
+    # push of the candidate branch must start the suite on Actions. No upstream workflow
+    # fires on these branches (their push triggers are master or tags).
+    branches: ['daroja/**']
+    # `+` is a filter metacharacter in GitHub Actions patterns; escape it (DAR-867 B2).
+    # Prove it with a throwaway tag (v0.0.0+daroja.1) before the first real release.
+    tags: ['v*\+daroja.*']
+permissions: {}
+concurrency:
+  group: daroja-release-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix: { mode: [general, serialized] }
+    permissions: { contents: read }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with: { node-version: "24" }
+      - run: corepack enable pnpm && pnpm install --frozen-lockfile
+      - run: pnpm run test:run:${{ matrix.mode }}
+  release:
+    needs: test
+    # Branch pushes stop after the tests. Releases come from tags only, behind the
+    # `release` environment (human reviewer, no self-review, no admin bypass; V-2026-12-06-04 item 4).
+    if: github.ref_type == 'tag'
+    environment: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions: { contents: write, id-token: write }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with: { node-version: "24" }
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Check tag, stamp and PATCHES.md
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          stamp="${TAG#v}"
+          [[ "$stamp" =~ ^[0-9]+\.[0-9]+\.[0-9]+\+daroja\.[1-9][0-9]*$ ]] || { echo "bad tag $TAG"; exit 1; }
+          grep -qF "\`$stamp\`" PATCHES.md || { echo "PATCHES.md does not name $stamp"; exit 1; }
+          echo "STAMP=$stamp" >> "$GITHUB_ENV"
+      - name: Build payload asset
+        # build-payload.sh exports PAPERCLIP_BUILD_COMMIT (= HEAD, the tagged GITHUB_SHA) and
+        # stamps cli/ and server/package.json; it fails if build-info.json or the server
+        # version is wrong (DAR-867 B1).
+        env: { CARGO_BUILD_JOBS: "2", PAPERCLIP_BUILD_COMMIT: "${{ github.sha }}" }
+        run: |
+          [ "$(git rev-parse HEAD)" = "$GITHUB_SHA" ] || { echo "checkout HEAD is not GITHUB_SHA"; exit 1; }
+          corepack enable pnpm && .daroja/build-payload.sh "$STAMP" out
+      - name: Check the asset's build stamp
+        run: |
+          a=$(ls out/*.tar.gz); d=$(mktemp -d)
+          tar -xzf "$a" -C "$d" ./node_modules/@paperclipai/server/package.json \
+            ./node_modules/@paperclipai/server/dist/build-info.json ./node_modules/paperclipai/package.json
+          s="$d/node_modules/@paperclipai/server"
+          jq -e --arg c "$GITHUB_SHA" '.commit == $c' "$s/dist/build-info.json"
+          jq -e --arg v "$STAMP" '.version == $v' "$s/package.json"
+          jq -e --arg v "$STAMP" '.version == $v' "$d/node_modules/paperclipai/package.json"
+      - name: Size gate (GitHub release asset cap)
+        run: |
+          a=$(ls out/*.tar.gz); b=$(stat -c %s "$a"); echo "asset bytes: $b"
+          [ "$b" -lt 2147483648 ] || { echo "asset is over 2 GiB; change the format before release"; exit 1; }
+      - name: Sign (keyless, bundle)
+        run: |
+          a=$(ls out/*.tar.gz)
+          cosign sign-blob --yes --bundle "$a.sigstore.json" "$a"
+          cosign verify-blob --bundle "$a.sigstore.json" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            --certificate-identity "https://github.com/${GITHUB_REPOSITORY}/.github/workflows/daroja-release.yml@${GITHUB_REF}" \
+            --certificate-github-workflow-repository "$GITHUB_REPOSITORY" \
+            --certificate-github-workflow-sha "$GITHUB_SHA" "$a"
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" out/* --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "Paperclip $STAMP (DarojaAI fork)" \
+            --notes "Upstream base and patches: PATCHES.md at ${GITHUB_SHA}. commit=${GITHUB_SHA}"
