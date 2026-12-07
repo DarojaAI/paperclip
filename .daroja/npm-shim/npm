@@ -1,0 +1,18 @@
+#!/bin/bash
+# npm as seen by scripts/prepare-bundled-package.mjs, and only by it (.daroja/pack-payload.mjs puts
+# this directory first on PATH for that one call; DAR-1077 item 2). That script stages a package's
+# bundled dependencies with one `npm install` and no lockfile. Here that install uses the committed
+# lockfile with `npm ci` (PAPERCLIP_BUNDLED_LOCK_DIR), or, for --relock, resolves fresh and copies
+# the lockfile out (PAPERCLIP_BUNDLED_LOCK_OUT). Any other npm call is refused.
+set -euo pipefail
+[ "$*" = "install --omit=dev --ignore-scripts --no-audit --no-fund" ] \
+  || { echo "npm shim: unexpected npm call: $*" >&2; exit 2; }
+[ -x "${PAPERCLIP_REAL_NPM:-}" ] || { echo "npm shim: PAPERCLIP_REAL_NPM not set" >&2; exit 2; }
+name=$(jq -r .name package.json); lock=${name#@}; lock=${lock//\//-}.package-lock.json
+if [ -n "${PAPERCLIP_BUNDLED_LOCK_DIR:-}" ]; then
+  cp "$PAPERCLIP_BUNDLED_LOCK_DIR/$lock" package-lock.json
+  exec "$PAPERCLIP_REAL_NPM" ci --omit=dev --ignore-scripts --no-audit --no-fund
+fi
+[ -n "${PAPERCLIP_BUNDLED_LOCK_OUT:-}" ] || { echo "npm shim: no lock dir and not relocking" >&2; exit 2; }
+"$PAPERCLIP_REAL_NPM" install --omit=dev --ignore-scripts --no-audit --no-fund
+mkdir -p "$PAPERCLIP_BUNDLED_LOCK_OUT"; cp package-lock.json "$PAPERCLIP_BUNDLED_LOCK_OUT/$lock"

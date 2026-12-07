@@ -1,0 +1,24 @@
+{
+  "name": "paperclip-payload",
+  "private": true,
+  "dependencies": {
+    "@paperclipai/adapter-claude-local": "file:../.tgz/paperclipai-adapter-claude-local.tgz",
+    "@paperclipai/adapter-codex-local": "file:../.tgz/paperclipai-adapter-codex-local.tgz",
+    "@paperclipai/adapter-cursor-cloud": "file:../.tgz/paperclipai-adapter-cursor-cloud.tgz",
+    "@paperclipai/adapter-cursor-local": "file:../.tgz/paperclipai-adapter-cursor-local.tgz",
+    "@paperclipai/adapter-gemini-local": "file:../.tgz/paperclipai-adapter-gemini-local.tgz",
+    "@paperclipai/adapter-grok-local": "file:../.tgz/paperclipai-adapter-grok-local.tgz",
+    "@paperclipai/adapter-kimi-local": "file:../.tgz/paperclipai-adapter-kimi-local.tgz",
+    "@paperclipai/adapter-openclaw-gateway": "file:../.tgz/paperclipai-adapter-openclaw-gateway.tgz",
+    "@paperclipai/adapter-opencode-local": "file:../.tgz/paperclipai-adapter-opencode-local.tgz",
+    "@paperclipai/adapter-pi-local": "file:../.tgz/paperclipai-adapter-pi-local.tgz",
+    "@paperclipai/adapter-utils": "file:../.tgz/paperclipai-adapter-utils.tgz",
+    "@paperclipai/db": "file:../.tgz/paperclipai-db.tgz",
+    "@paperclipai/hermes-paperclip-adapter": "file:../.tgz/paperclipai-hermes-paperclip-adapter.tgz",
+    "@paperclipai/plugin-sdk": "file:../.tgz/paperclipai-plugin-sdk.tgz",
+    "@paperclipai/server": "file:../.tgz/paperclipai-server.tgz",
+    "@paperclipai/shared": "file:../.tgz/paperclipai-shared.tgz",
+    "@paperclipai/skills-catalog": "file:../.tgz/paperclipai-skills-catalog.tgz",
+    "paperclipai": "file:../.tgz/paperclipai.tgz"
+  }
+}
