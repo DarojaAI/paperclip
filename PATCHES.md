@@ -6,7 +6,8 @@ so every commit names its upstream source). The only other additions are this fi
 build tooling under `.daroja/` (payload build and pack, not part of the shipped code) plus
 `.github/workflows/daroja-release.yml` (test, build, keyless cosign signature, release).
 
-- Release stamp: `2026.1202.0+daroja.1` (set in `cli/package.json` and `server/package.json` at
+- **Which build is pinned.** This branch (`daroja/v2026.1202.0+daroja.1`) is the default branch. The prod and test pins (paperclip-ops #18, #21; linux-desktop-seed #4336) run `v2026.1117.0+daroja.2` from branch `agent/infra-actions/v2026.1117.0-daroja.2` (tag `fastpath-2026.1117.0-daroja.2`). That branch carries rows 1–2 plus one fork-only row (PEM minimum length, commit `ad2d52203`). The pin of record is an operator decision (DAR-1247).
+- Release stamp: `2026.1202.0+daroja.1` (this branch; the 1117 branch uses `2026.1117.0+daroja.2`) (set in `cli/package.json` and `server/package.json` at
   package time only; the build also records the commit in `server/dist/build-info.json`).
 - Approval: board 304cfece (2026-12-05), phase 2 on test and head only. Prod needs a separate board approval.
 - Stop rule: when an upstream **stable** release contains every patch below, the fork
@@ -21,6 +22,20 @@ build tooling under `.daroja/` (payload build and pack, not part of the shipped 
 
 Check: `git diff --stat v2026.1202.0 3613cce61` is 7 files, +351/−9, the sum of the two
 PRs' own counts (+297/−8 and +54/−1). Both applied with no conflicts.
+
+## Tracking issues (DarojaAI/paperclip-release)
+
+Each patch row has one issue in this repo. Each issue names the public paperclipai/paperclip item, or states the search that found none.
+
+| Patch | paperclip-release issue | Public paperclipai/paperclip item |
+|---|---|---|
+| Row 1: redact private keys in agent responses and exports | #5 | [#21655](https://github.com/paperclipai/paperclip/pull/21655) (PR, open) |
+| Row 2: redact private identity keys on historical run reads | #6 | [#23455](https://github.com/paperclipai/paperclip/pull/23455) (PR, open) |
+| 1117 branch only: PEM body minimum length (`ad2d52203`) | #7 | none found: searched "PEM minimum", "PEM private key redact" |
+| 1117 branch only: overlay build (`.daroja/overlay-build.sh`) | #8 | none found: searched "overlay build", "ignore-scripts", "allowScripts" |
+| Runner metadata erased by run-failure redaction (no row yet) | #14 | none found: searched "GITHUB_JOB" |
+
+Shipped fork work with no patch row: #9 (install fast path, done), #16 (upstream workflow parking, done), #17 (release workflow, done).
 
 ## Adding or dropping a patch
 
