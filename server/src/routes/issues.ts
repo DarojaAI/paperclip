@@ -1,3 +1,4 @@
+import { historicalAdapterType, isConversationAdapter } from "../services/conversation-continuation.js";
 import { assertAgentInteraction } from "../services/agent-interaction-policy.js";
 import { isAppQuestionCardKey } from "../services/mcp-elicitation.js";
 import { listStalledDependencies } from "../services/recovery/blocker-stall-wakeups.js";
@@ -18587,6 +18588,17 @@ export function issueRoutes(
         }
         if (locked.activeRun?.status === "running" && locked.activeRun.id !== req.body.targetRunId) {
           throw conflict("The queued message targets a stale run", { code: "queued_comment_stale_target" });
+        }
+        // A legacy run on a process/webhook adapter keeps its reconciliation
+        // contract: cancelling it settles a no-replay hold that never admits
+        // the saved message (DAR-35). Leave the run alone; the queue delivers
+        // when it ends on its own.
+        if (locked.activeRun?.status === "running" && locked.activeRun.runtimeMode === "legacy") {
+          const historical = await historicalAdapterType(tx as unknown as Db, locked.activeRun);
+          if (historical && !isConversationAdapter(historical)) {
+            throw conflict("This agent cannot be interrupted to send queued messages. They will be delivered when its current run ends.",
+              { code: "queued_comment_interrupt_unsupported_adapter" });
+          }
         }
         // A run that has not started its first provider turn takes these
         // messages into that turn. Stopping it would only discard its setup.

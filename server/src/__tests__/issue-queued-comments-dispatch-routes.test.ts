@@ -842,6 +842,28 @@ describeEmbeddedPostgres("issue queued-comment dispatch routes", () => {
     },
   );
 
+  // DAR-35: interrupting a legacy run on a webhook/process adapter leaves a
+  // no-replay hold that never admits the saved message. Refuse the interrupt
+  // up front so the run keeps going and the message delivers when it ends.
+  it("refuses Interrupt on a running legacy run of a non-conversation adapter and keeps the queue intact", async () => {
+    const seeded = await seedQueue();
+    await db.update(agents).set({ adapterType: "openclaw_gateway" }).where(eq(agents.id, seeded.agentId));
+    await db.update(heartbeatRuns).set({ runtimeMode: "legacy", status: "running", startedAt: new Date(),
+      runnerProfileJson: { adapterDispatch: { adapterType: "openclaw_gateway" } },
+    }).where(eq(heartbeatRuns.id, seeded.runId));
+    const client = app(seeded.companyId);
+    const queue = await request(client).get(`/api/issues/${seeded.issueId}/queued-comments`).expect(200);
+    const sent = await request(client).post(`/api/issues/${seeded.issueId}/queued-comments/interrupt`).send({
+      queueId: seeded.wakeId, revision: queue.body.revision, targetRunId: seeded.runId,
+    });
+    expect(sent.status, JSON.stringify(sent.body)).toBe(409);
+    expect(sent.body.details?.code).toBe("queued_comment_interrupt_unsupported_adapter");
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, seeded.runId)))[0]!.status).toBe("running");
+    const [saved] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, seeded.wakeId));
+    expect(saved.status).toBe("deferred_issue_execution");
+    expect(saved.payload?.queuedCommentInterrupt).toBeUndefined();
+  });
+
   // N-06: the composer offers "Send" for a deferred queue with no running
   // turn. The issue's own run can still be waiting to start (queued) or to
   // retry (scheduled_retry); that Send must be accepted and delivered next.
