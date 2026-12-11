@@ -1,0 +1,168 @@
+# Reference copy. Belongs in DarojaAI/paperclip-release at .github/workflows/daroja-release.yml.
+# The install side (paperclip-ops scripts/install/paperclip.sh) trusts ONLY this file's
+# keyless signature, for the exact commit pinned in config/paperclip-version.<env>.
+# A human must commit it the first time: the agent GitHub App has no `workflows`
+# permission (DAR-689). Later agent pushes (patches, PATCHES.md, .daroja/) touch no
+# workflow file.
+# Jobs: test (suite) -> build (installs, build, pack; contents: read, no OIDC) -> release (the
+# `release` environment; downloads the built artifact, checks its sha256, signs, publishes; the
+# only job with id-token: write). Split per security's DAR-1063 condition 1 (DAR-1077).
+name: daroja-release
+# Only this workflow may run in the fork: disable Actions for every other workflow in the
+# fork's settings (upstream docker.yml also fires on `v*`; DAR-867).
+on:
+  push:
+    # A push to a fork release branch runs the test job only (DAR-983): the board's first
+    # push of the candidate branch must start the suite on Actions. No upstream workflow
+    # fires on these branches (their push triggers are master or tags).
+    branches: ['daroja/**']
+    # `+` is a filter metacharacter in GitHub Actions patterns; escape it (DAR-867 B2).
+    # Prove it with a throwaway tag (v0.0.0+daroja.1) before the first real release.
+    tags: ['v*\+daroja.*']
+permissions: {}
+concurrency:
+  group: daroja-release-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  # Not `test`: GitHub sets GITHUB_JOB to the job id, and run-failure redaction treats
+  # short unknown host env values as private whole tokens, so `test` erased ".test." from
+  # stack paths and failed heartbeat-process-recovery assertions (DAR-1229).
+  release_tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix: { mode: [general, serialized] }
+    permissions: { contents: read }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with: { node-version: "24" }
+      # Upstream's tests read upstream's workflow files. They are parked where GitHub
+      # never runs them; this puts them back in this job's checkout only.
+      - run: cp .github/upstream-workflows/*.yml .github/workflows/
+      - run: corepack enable pnpm && pnpm install --frozen-lockfile
+      # Upstream runs Rust-backed server suites in a separate lane after a prebuild
+      # (release-verify.yml "Build native server test binaries"). Here they run in `general`,
+      # where a cold release compile inside a beforeAll trips the 8-min stall reporter (DAR-1229).
+      # rustup picks the toolchain from the current directory. The pin lives in
+      # packages/paperclip-runner/rust-toolchain.toml, but vitest runs every test from the
+      # repo root, so the test's own `cargo build` would use the image's stable compiler and
+      # rebuild from scratch. Export the pin job-wide, as upstream release-verify.yml does.
+      - name: Select the pinned Runner Rust toolchain
+        if: matrix.mode == 'general'
+        working-directory: packages/paperclip-runner
+        run: |
+          set -euo pipefail
+          rustup show
+          toolchain="$(rustup show active-toolchain | awk '{print $1}')"
+          echo "RUSTUP_TOOLCHAIN=$toolchain" >> "$GITHUB_ENV"
+      - name: Build native server test binaries
+        if: matrix.mode == 'general'
+        timeout-minutes: 45
+        working-directory: packages/paperclip-runner
+        run: |
+          set -euo pipefail
+          pnpm build:rust
+          cargo build --release --manifest-path runner/Cargo.toml --locked -p paperclip-runner-core \
+            --bin paperclip-runnerd --bin fake-codex-app-server --example recovery-fixture
+      # On a tag push GITHUB_REF_TYPE is `tag`, a new short value the redactor would erase as a
+      # whole word in run-failure reports (same mechanism as `test` above). No test reads it.
+      - run: env -u GITHUB_REF_TYPE pnpm run test:run:${{ matrix.mode }}
+  build:
+    needs: release_tests
+    # Branch pushes stop after the tests. Releases come from tags only.
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    # Installs and packs run here, with no OIDC token and a read-only token (DAR-1077 item 1).
+    permissions: { contents: read }
+    outputs:
+      asset: ${{ steps.digest.outputs.asset }}
+      sha256: ${{ steps.digest.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with: { node-version: "24" }
+      - name: Check tag, stamp and PATCHES.md
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          stamp="${TAG#v}"
+          [[ "$stamp" =~ ^[0-9]+\.[0-9]+\.[0-9]+\+daroja\.[1-9][0-9]*$ ]] || { echo "bad tag $TAG"; exit 1; }
+          grep -qF "\`$stamp\`" PATCHES.md || { echo "PATCHES.md does not name $stamp"; exit 1; }
+          echo "STAMP=$stamp" >> "$GITHUB_ENV"
+      - name: Build payload asset
+        # build-payload.sh exports PAPERCLIP_BUILD_COMMIT (= HEAD, the tagged GITHUB_SHA), installs
+        # every third-party dependency from committed lockfiles with install scripts off (except the
+        # short PAYLOAD_SCRIPTS list), and fails if build-info.json or the server version is wrong.
+        env: { CARGO_BUILD_JOBS: "2" }
+        run: |
+          [ "$(git rev-parse HEAD)" = "$GITHUB_SHA" ] || { echo "checkout HEAD is not GITHUB_SHA"; exit 1; }
+          corepack enable pnpm && bash .daroja/build-payload.sh "$STAMP" out
+      - name: Check the asset's build stamp
+        run: |
+          a=$(ls out/*.tar.gz); d=$(mktemp -d)
+          tar -xzf "$a" -C "$d" ./node_modules/@paperclipai/server/package.json \
+            ./node_modules/@paperclipai/server/dist/build-info.json ./node_modules/paperclipai/package.json
+          s="$d/node_modules/@paperclipai/server"
+          jq -e --arg c "$GITHUB_SHA" '.commit == $c' "$s/dist/build-info.json"
+          jq -e --arg v "$STAMP" '.version == $v' "$s/package.json"
+          jq -e --arg v "$STAMP" '.version == $v' "$d/node_modules/paperclipai/package.json"
+      - name: Size gate (GitHub release asset cap)
+        run: |
+          a=$(ls out/*.tar.gz); b=$(stat -c %s "$a"); echo "asset bytes: $b"
+          [ "$b" -lt 2147483648 ] || { echo "asset is over 2 GiB; change the format before release"; exit 1; }
+      - name: Record digest
+        id: digest
+        run: |
+          a=$(ls out/*.tar.gz); [ "$(find out -mindepth 1 | wc -l)" = 2 ] || { ls out; echo "out/ must hold the asset and its .sha256 only"; exit 1; }
+          echo "asset=$(basename "$a")" >> "$GITHUB_OUTPUT"
+          echo "sha256=$(sha256sum "$a" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: payload, path: out/, if-no-files-found: error, retention-days: 1 }
+  release:
+    needs: build
+    if: github.ref_type == 'tag'
+    # Behind the `release` environment (human reviewer, no self-review, no admin bypass;
+    # V-2026-12-06-04 item 4). No checkout, no install, no build: this job only takes the built
+    # artifact, checks its sha256 against the build job's output, signs it and publishes it.
+    environment: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions: { contents: write, id-token: write }
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: payload, path: out }
+      - name: Verify the artifact digest
+        env:
+          ASSET: ${{ needs.build.outputs.asset }}
+          SHA256: ${{ needs.build.outputs.sha256 }}
+        run: |
+          [[ "$ASSET" =~ ^paperclip-[0-9]+\.[0-9]+\.[0-9]+-daroja\.[1-9][0-9]*-linux-x64\.tar\.gz$ ]] || { echo "bad asset name $ASSET"; exit 1; }
+          [[ "$SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "bad sha256 output"; exit 1; }
+          [ "$(ls out)" = "$(printf '%s\n%s' "$ASSET" "$ASSET.sha256")" ] || { ls -la out; echo "unexpected files in artifact"; exit 1; }
+          echo "$SHA256  out/$ASSET" | sha256sum -c -
+          [ "$(cut -d' ' -f1 "out/$ASSET.sha256")" = "$SHA256" ] || { echo ".sha256 file disagrees"; exit 1; }
+          stamp="${GITHUB_REF_NAME#v}"
+          [ "$ASSET" = "paperclip-${stamp%%+*}-${stamp#*+}-linux-x64.tar.gz" ] || { echo "asset is not for tag $GITHUB_REF_NAME"; exit 1; }
+          echo "A=out/$ASSET" >> "$GITHUB_ENV"; echo "STAMP=$stamp" >> "$GITHUB_ENV"
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Sign (keyless, bundle)
+        run: |
+          cosign sign-blob --yes --bundle "$A.sigstore.json" "$A"
+          cosign verify-blob --bundle "$A.sigstore.json" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            --certificate-identity "https://github.com/${GITHUB_REPOSITORY}/.github/workflows/daroja-release.yml@${GITHUB_REF}" \
+            --certificate-github-workflow-repository "$GITHUB_REPOSITORY" \
+            --certificate-github-workflow-sha "$GITHUB_SHA" "$A"
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" out/* --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "Paperclip $STAMP (DarojaAI fork)" \
+            --notes "Upstream base and patches: PATCHES.md at ${GITHUB_SHA}. commit=${GITHUB_SHA}"
