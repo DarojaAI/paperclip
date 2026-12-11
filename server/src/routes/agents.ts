@@ -194,6 +194,7 @@ import {
 import {
   REDACTED_EVENT_VALUE,
   redactAgentAdapterConfig,
+  restoreRedactedDeviceKey,
   redactEventPayload,
 } from "../redaction.js";
 import { redactCurrentUserValue } from "../log-redaction.js";
@@ -3110,14 +3111,7 @@ export function agentRoutes(
     requestedConfig: Record<string, unknown>,
     existingConfig: Record<string, unknown>,
   ): Record<string, unknown> {
-    // Agent reads redact the gateway device key; a client that echoes the
-    // placeholder back must not overwrite the stored key (DAR-3006).
-    if (requestedConfig.devicePrivateKeyPem === REDACTED_EVENT_VALUE) {
-      const { devicePrivateKeyPem: _placeholder, ...withoutKey } = requestedConfig;
-      requestedConfig = typeof existingConfig.devicePrivateKeyPem === "string" && existingConfig.devicePrivateKeyPem
-        ? { ...withoutKey, devicePrivateKeyPem: existingConfig.devicePrivateKeyPem }
-        : withoutKey;
-    }
+    requestedConfig = restoreRedactedDeviceKey(requestedConfig, existingConfig);
     const requestedEnv = asRecord(requestedConfig.env);
     const existingEnv = asRecord(existingConfig.env);
     if (!requestedEnv || !existingEnv) return requestedConfig;

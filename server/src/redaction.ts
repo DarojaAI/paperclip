@@ -1099,3 +1099,18 @@ export function redactSensitiveText(input: string): string {
     REDACTED_EVENT_VALUE,
   );
 }
+
+/**
+ * Agent reads redact the gateway device key. A client that echoes the
+ * placeholder back must not overwrite the stored key (DAR-3006): keep the
+ * stored key, or drop the placeholder when none is stored.
+ */
+export function restoreRedactedDeviceKey(
+  requestedConfig: Record<string, unknown>,
+  existingConfig: Record<string, unknown>,
+): Record<string, unknown> {
+  if (requestedConfig.devicePrivateKeyPem !== REDACTED_EVENT_VALUE) return requestedConfig;
+  const { devicePrivateKeyPem: _placeholder, ...withoutKey } = requestedConfig;
+  const stored = existingConfig.devicePrivateKeyPem;
+  return typeof stored === "string" && stored ? { ...withoutKey, devicePrivateKeyPem: stored } : withoutKey;
+}
