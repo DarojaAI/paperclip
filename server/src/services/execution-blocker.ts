@@ -6,7 +6,7 @@ import { legacyShutdownBeforeDispatchCondition } from "./legacy-shutdown-before-
 import { and, desc, eq, gt, inArray, not, or, sql, type SQL } from "drizzle-orm";
 import { conversationRecoveryActionPredicate, getConversationOwnershipBlocker } from "./conversation-continuation.js";
 import { z } from "zod";
-import { agentWakeupRequests, chatConversations, chatEndpoints, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueComments, issues, issueRecoveryActions, nativeRunFinalizations, nativeRunResults, toolConnections, workspaceOperations, type Db } from "@paperclipai/db";
+import { activityLog, agentWakeupRequests, chatConversations, chatEndpoints, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueComments, issues, issueRecoveryActions, nativeRunFinalizations, nativeRunResults, toolConnections, workspaceOperations, type Db } from "@paperclipai/db";
 import { canContinueCancelledRun, readRunCancellation } from "./run-cancellation.js";
 import { canRetryStoppedRun } from "./cancelled-native-startup.js";
 import { heldRetryOffersRetry, heldTaskRetryRefusals } from "./task-retry-eligibility.js";
@@ -337,6 +337,30 @@ export function restoreHoldReleasedForCurrentOwnerPredicate() {
 }
 
 /**
+ * A resolved legacy reconciliation record that only survives because automatic
+ * replay is blocked. Once the issue gets a new assignee, or moves into todo,
+ * after the record resolved, a person or agent has re-decided the work, so the
+ * record no longer holds wakes. Active and escalated records are never released
+ * here. Strictly true or false, because callers negate it.
+ */
+export function resolvedHoldReleasedByReassignmentPredicate() {
+  return sql`coalesce((${and(
+    eq(issueRecoveryActions.status, "resolved"),
+    eq(issueRecoveryActions.cause, "legacy_execution_requires_reconciliation"),
+    sql`${issueRecoveryActions.resolvedAt} is not null`,
+    sql`exists (select 1 from ${activityLog} change
+      where change.company_id = ${issueRecoveryActions.companyId}
+        and change.entity_type = 'issue'
+        and change.entity_id = ${issueRecoveryActions.sourceIssueId}::text
+        and change.action = 'issue.updated'
+        and change.created_at > ${issueRecoveryActions.resolvedAt}
+        and (change.details->'changes' ? 'assigneeAgentId'
+          or change.details->'changes' ? 'assigneeUserId'
+          or change.details->'changes'->'status'->>'to' = 'todo'))`,
+  )}), false)`;
+}
+
+/**
  * The coordinator's own scheduled resume of one native run: the active action
  * that its failure wrote for that run and whose wake policy resumes that same
  * run. It is the authority for that resume, not a hold against it. A saved
@@ -436,6 +460,7 @@ export async function getExecutionBlocker(db: Db, companyId: string, issueId: st
     eq(issueRecoveryActions.sourceIssueId, issueId),
     executionBlockerPredicate(),
     not(restoreHoldReleasedForCurrentOwnerPredicate()),
+    not(resolvedHoldReleasedByReassignmentPredicate()),
     boundary ? or(gt(issueRecoveryActions.createdAt, boundary.createdAt), nativeExecutionRecoveryActionPredicate()) : undefined,
     options?.resumingNativeRunId ? not(ownNativeResumePredicate(options.resumingNativeRunId)) : undefined,
   )).orderBy(desc(issueRecoveryActions.updatedAt), desc(issueRecoveryActions.id)).limit(1);

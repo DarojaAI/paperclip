@@ -1,6 +1,9 @@
 import { createHash } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { agentWakeupRequests, type Db } from "@paperclipai/db";
+import { logActivity } from "./activity-log.js";
+
+export const WAKE_HELD_BY_RECOVERY_ACTION = "issue.wake_held_by_recovery_record";
 
 type WakeRequest = typeof agentWakeupRequests.$inferInsert;
 
@@ -58,5 +61,30 @@ export async function recordExecutionWait(
       executionWait: { ...condition, requestedIdempotencyKey: request.idempotencyKey ?? null },
     },
   });
+  // A held wake creates no run, so the person or agent who triggered it would
+  // otherwise get no signal. Leave a visible entry on the issue. Coalesced
+  // repeats stay quiet: the first entry already names the hold.
+  if (request.reason === "execution_reconciliation_required") {
+    await logActivity(tx, {
+      companyId: request.companyId,
+      actorType: "system",
+      actorId: "system",
+      action: WAKE_HELD_BY_RECOVERY_ACTION,
+      entityType: "issue",
+      entityId: issueId,
+      agentId: request.agentId,
+      details: {
+        skippedWakeReason: request.reason,
+        wakeSource: request.source ?? null,
+        wakeTriggerDetail: request.triggerDetail ?? null,
+        requestedByActorType: request.requestedByActorType ?? null,
+        requestedByActorId: request.requestedByActorId ?? null,
+        recoveryActionId: condition.recoveryActionId ?? null,
+        message: condition.message ?? null,
+        nextAction: request.error ?? null,
+        howToRelease: "Comment on the issue as a person, or assign it to someone else, or move it to todo again. A resolved record releases on a new assignee or a new todo transition.",
+      },
+    });
+  }
   return { created: true };
 }
