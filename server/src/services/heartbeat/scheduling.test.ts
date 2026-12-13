@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { setTimeout as realDelay } from "node:timers/promises";
 import type { Db } from "@paperclipai/db";
 import {
-  activityLog, applyPendingMigrations, reconcileDatabaseWork, agents, agentSessionGoalActions, agentTaskSessions, companies, createDb,
+  activityLog, agentWakeupRequests, applyPendingMigrations, reconcileDatabaseWork, agents, agentSessionGoalActions, agentTaskSessions, companies, createDb,
   completionContracts, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRuns, issueComments, issues, nativeRunFinalizations, nativeRunResults,
 } from "@paperclipai/db";
 import { eq, sql } from "drizzle-orm";
@@ -200,6 +200,20 @@ describe.skipIf(!postgres.supported)("heartbeat scheduling database boundary", (
     expect(calls[0]![1]!.issueStateGuard).toMatchObject({
       assigneeAgentId: f.agent.id, statuses: ["in_progress"], monitorNextCheckAt: dueAt.toISOString(), monitorWakeRequestedAt: now.toISOString(),
     });
+  });
+
+  it("does not re-admit a monitor wake that is already waiting behind an active run (DAR-2135)", async () => {
+    const f = await fixture();
+    await db.insert(agentWakeupRequests).values({
+      companyId: f.company.id, agentId: f.agent.id, source: "automation", triggerDetail: "system",
+      reason: "issue_monitor_due", status: "deferred_issue_execution", payload: { issueId: f.issue.id },
+      idempotencyKey: `issue-monitor:${f.issue.id}:${dueAt.toISOString()}`,
+    });
+    for (let i = 0; i < 3; i++) {
+      expect(await f.scheduler.tickTimers(now)).toEqual({ checked: 1, enqueued: 0, skipped: 1 });
+    }
+    expect(f.deps.enqueueWakeup).not.toHaveBeenCalled();
+    expect(await readIssue(f.issue.id)).toMatchObject({ monitorNextCheckAt: dueAt, monitorWakeRequestedAt: null, monitorAttemptCount: 0 });
   });
 
   it("keeps manual error recovery distinct from scheduled client-error handling", async () => {
