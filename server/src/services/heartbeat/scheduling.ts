@@ -786,6 +786,22 @@ export function createHeartbeatScheduling(
         }
       } else {
         let executionDeferredCause: string | null = null;
+        // DAR-2135: a wake for this exact check time may already be waiting
+        // behind an active run. Admitting it again inserts one more wake row
+        // on every scheduler tick, and each row later becomes a full run.
+        const monitorWakeKey = `issue-monitor:${claimed.id}:${scheduledAtIso}`;
+        const [pendingMonitorWake] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
+          .where(and(eq(agentWakeupRequests.companyId, claimed.companyId),
+            eq(agentWakeupRequests.agentId, targetAgentId),
+            eq(agentWakeupRequests.idempotencyKey, monitorWakeKey),
+            inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution", "claimed"])))
+          .limit(1);
+        if (pendingMonitorWake) {
+          await releaseIssueMonitorWithDiagnostic(claimed, input, {
+            action: "issue.monitor_deferred", reason: "monitor_wake_already_pending",
+          });
+          return { outcome: "skipped" as const, reason: "monitor_wake_already_pending" };
+        }
         const wake = await enqueueWakeup(targetAgentId, {
           issueStateGuard: { statuses: [claimed.status], assigneeAgentId: claimed.assigneeAgentId,
             monitorNextCheckAt: scheduledAtIso, monitorWakeRequestedAt: claimed.monitorWakeRequestedAt!.toISOString(),
