@@ -123,6 +123,27 @@ export function createHeartbeatAgentStatus(db: Db) {
     publishStatus(result.updated, outcome);
   }
 
+  /** Platform-fault recovery (DAR-4004): an agent left in error only because
+   * its latest run was reaped as process_lost, with no live work, returns to
+   * idle. Run after the orphan reaper so a restart never strands agents. */
+  async function clearProcessLostErrors(liveRunIds: () => ReadonlySet<string>, scope: { companyId?: string } = {}) {
+    const now = new Date();
+    const rows = await db.execute(sql`UPDATE agents SET status = 'idle', error_reason = NULL, updated_at = ${now.toISOString()}::timestamptz
+      WHERE status = 'error' AND lifecycle_state = 'ready'
+        ${scope.companyId ? sql`AND company_id = ${scope.companyId}` : sql``}
+        AND (SELECT r.error_code FROM heartbeat_runs r
+          WHERE r.company_id = agents.company_id AND r.agent_id = agents.id
+          ORDER BY r.finished_at DESC NULLS LAST, r.created_at DESC, r.id DESC LIMIT 1) = 'process_lost'
+        AND ${settledAgentWorkCondition(liveRunIds(), now)}
+      RETURNING id, company_id`);
+    const cleared = [...rows] as Array<{ id: string; company_id: string }>;
+    for (const row of cleared) {
+      const [agent] = await db.select().from(agents).where(eq(agents.id, row.id));
+      if (agent) publishStatus(agent, "process_lost_cleared");
+    }
+    return cleared.map(r => r.id);
+  }
+
   async function reconcileStrandedAgentStatuses(liveRunIds: () => ReadonlySet<string>, scope: { companyId?: string; agentId?: string; onDeferredDeadline?: (at: number) => void } = {}) {
     const now = new Date();
     const cutoff = new Date(now.getTime() - RECONCILIATION_GRACE_MS);
@@ -199,5 +220,5 @@ export function createHeartbeatAgentStatus(db: Db) {
     return reconciled;
   }
 
-  return { finalizeAgentStatus, reconcileStrandedAgentStatuses };
+  return { finalizeAgentStatus, reconcileStrandedAgentStatuses, clearProcessLostErrors };
 }
