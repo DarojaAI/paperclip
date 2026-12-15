@@ -3052,7 +3052,10 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         },
       });
 
+      // A reaped orphan (process_lost) is a platform fault, not an agent
+      // fault: settle the agent to idle so it is not left in error (DAR-4004).
       await finalizeAgentStatus(run.agentId, "failed", baseMessage, {
+        keepIdleOnFailure: true,
         wasFirstHeartbeat: timerClaimWasFirstHeartbeat(settledRun),
       });
       await startNextQueuedRunForAgent(run.agentId);
