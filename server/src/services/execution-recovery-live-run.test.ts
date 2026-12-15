@@ -1,3 +1,4 @@
+// test-budget:allow-standalone-db: needs its own database to seed an exited controller pid and a live newer run without sharing recovery-suite fixtures
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
