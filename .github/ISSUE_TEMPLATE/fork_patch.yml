@@ -1,0 +1,41 @@
+name: Fork patch
+description: Track a patch we carry on top of upstream paperclipai
+title: "[fork] "
+labels: ["carried"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        SECURITY: never describe a security problem in a public upstream issue. Report it through paperclipai's private vulnerability reporting, and only after board approval.
+  - type: input
+    id: upstream_issue
+    attributes:
+      label: Upstream issue URL
+      placeholder: "https://github.com/paperclipai/paperclip/issues/..."
+  - type: input
+    id: upstream_pr
+    attributes:
+      label: Upstream PR URL
+      placeholder: "https://github.com/paperclipai/paperclip/pull/..."
+  - type: textarea
+    id: why_carried
+    attributes:
+      label: Why we carry it
+    validations:
+      required: true
+  - type: dropdown
+    id: security_rating
+    attributes:
+      label: Security rating (filled by daroja_security_agent)
+      options: [not-assessed, none, low, medium, high, critical]
+  - type: textarea
+    id: test_evidence
+    attributes:
+      label: Test evidence
+    validations:
+      required: true
+  - type: input
+    id: paperclip_task
+    attributes:
+      label: Paperclip task link
+      placeholder: "/DAR/issues/DAR-..."
