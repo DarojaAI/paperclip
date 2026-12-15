@@ -3052,7 +3052,10 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         },
       });
 
+      // A reaped orphan (process_lost) is a platform fault, not an agent
+      // fault: settle the agent to idle so it is not left in error (DAR-4004).
       await finalizeAgentStatus(run.agentId, "failed", baseMessage, {
+        keepIdleOnFailure: true,
         wasFirstHeartbeat: timerClaimWasFirstHeartbeat(settledRun),
       });
       await startNextQueuedRunForAgent(run.agentId);
@@ -3212,6 +3215,11 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       ...activeRunExecutions, ...runningProcesses.keys(), ...adapterExecutionControls.keys(),
     ])).catch(() => {
       logger.error({ errorKind: "agent_status_reconciliation_failed" }, "stranded agent status repair failed");
+    });
+    await createHeartbeatAgentStatus(db).clearProcessLostErrors(() => new Set([
+      ...activeRunExecutions, ...runningProcesses.keys(), ...adapterExecutionControls.keys(),
+    ])).catch(() => {
+      logger.error({ errorKind: "process_lost_error_clear_failed" }, "process_lost agent error clear failed");
     });
 
     return { reaped: reaped.length, runIds: reaped };
