@@ -550,6 +550,36 @@ describe("releaseIssueExecution", () => {
     expect(promotedContextSnapshot.acceptedPlanWakeRouting).toEqual({ targetAgentId: "agent-1" });
   });
 
+  it.each([
+    ["cleared monitor", null, "2026-12-16T08:00:00.000Z", true],
+    ["rescheduled monitor", new Date("2026-12-17T08:00:00.000Z"), "2026-12-16T08:00:00.000Z", true],
+    ["matching monitor", new Date("2026-12-16T08:00:00.000Z"), "2026-12-16T08:00:00.000Z", false],
+  ] as const)("cancels a held monitor wake instead of promoting it: %s", async (_label, monitorNextCheckAt, wakeNextCheckAt, cancelled) => {
+    const queue = [wakeCandidate({
+      agentId: ISSUE.assigneeAgentId!, requestedByActorType: "agent",
+      reason: "issue_monitor_due", wakeReason: "issue_monitor_due",
+      payload: { issueId: ISSUE.id, nextCheckAt: wakeNextCheckAt },
+    })];
+    const transaction = createFakeTransaction({
+      findNextDeferredWake: vi.fn(async () => queue.shift() ?? null),
+    });
+    const release = createReleaseIssueExecution({
+      issueLock: createFakeIssueLock(createFakeHost(), transaction, { ...ISSUE, monitorNextCheckAt }),
+      recovery: createFakeRecovery(),
+    });
+    const result = await release({ companyId: RUN.companyId, runId: RUN.id, now: new Date() });
+    if (cancelled) {
+      expect(transaction.cancelDeferredWake).toHaveBeenCalledWith(expect.objectContaining({
+        wakeId: "wake-1", reason: "Deferred monitor wake no longer matches the task's monitor",
+      }));
+      expect(transaction.finalizePromotedWake).not.toHaveBeenCalled();
+      expect(result.outcome.kind).not.toBe("promoted");
+    } else {
+      expect(transaction.cancelDeferredWake).not.toHaveBeenCalled();
+      expect(result.outcome.kind).toBe("promoted");
+    }
+  });
+
   it.each(["done", "cancelled"])("cancels stale assignee continuations before claiming promotion on %s tasks", async (status) => {
     const queue = [wakeCandidate({ agentId: ISSUE.assigneeAgentId!, requestedByActorType: "agent" })];
     const transaction = createFakeTransaction({
