@@ -1045,6 +1045,10 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
 
   const state = createExecutionState(runId);
   const controller = new AbortController();
+  // Register this adapter's cancellation path before waiting on the remote run.
+  // Without this, Paperclip can cancel the heartbeat while the Hermes run keeps
+  // executing remotely, leaving an orphaned run behind a recovery hold.
+  await ctx.onCancellationReady?.();
   void consumeEvents({
     ctx,
     baseUrl,
@@ -1070,9 +1074,49 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     timeoutTimer = setTimeout(() => resolve("timeout"), timeoutMs);
   });
 
-  const outcome = await Promise.race([state.terminalPromise, timeoutPromise]);
+  let cancellationListener: (() => void) | null = null;
+  const cancellationPromise = new Promise<"cancelled">((resolve) => {
+    const signal = ctx.signal;
+    if (!signal) return;
+    if (signal.aborted) {
+      resolve("cancelled");
+      return;
+    }
+    cancellationListener = () => resolve("cancelled");
+    signal.addEventListener("abort", cancellationListener, { once: true });
+  });
+
+  const outcome = await Promise.race([state.terminalPromise, timeoutPromise, cancellationPromise]);
   if (timeoutTimer) clearTimeout(timeoutTimer);
+  if (cancellationListener) ctx.signal?.removeEventListener("abort", cancellationListener);
   controller.abort();
+
+  if (outcome === "cancelled") {
+    await ctx.onLog("stdout", `[hermes-gateway] cancellation requested; stopping run ${runId}\n`);
+    await stopRun({ ctx, baseUrl, headers: eventHeaders, runId, redactText });
+    const finalStatus = await fetchFinalStatus({ baseUrl, headers: eventHeaders, runId, deadlineMs: STOP_GRACE_MS });
+    const stoppedStatus = extractStatus(finalStatus) ?? "cancelled";
+    if (!TERMINAL_STATUSES.has(stoppedStatus)) {
+      await ctx.onLog(
+        "stderr",
+        `[hermes-gateway] stop requested but run ${runId} is still ${stoppedStatus} after ${STOP_GRACE_MS}ms\n`,
+      );
+    }
+    markTerminal(state, {
+      runId,
+      status: TERMINAL_STATUSES.has(stoppedStatus) ? stoppedStatus : "cancelled",
+      eventName: "operator_cancelled",
+      payload: finalStatus ?? { status: "cancelled", error: "operator_cancelled" },
+      output: finalStatus ? extractOutput(finalStatus) : null,
+    });
+    return mapFinalResultForTest({
+      terminal: state.terminal!,
+      outputChunks: state.outputChunks,
+      sessionKey,
+      strategy,
+      redactText,
+    });
+  }
 
   if (outcome === "timeout") {
     await stopRun({ ctx, baseUrl, headers: eventHeaders, runId, redactText });
