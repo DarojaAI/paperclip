@@ -18593,7 +18593,9 @@ export function issueRoutes(
         // contract: cancelling it settles a no-replay hold that never admits
         // the saved message (DAR-35). Leave the run alone; the queue delivers
         // when it ends on its own.
-        if (locked.activeRun?.status === "running" && locked.activeRun.runtimeMode === "legacy") {
+        // A run still preparing has no provider turn to lose; the first-turn path below handles it.
+        if (locked.activeRun?.status === "running" && locked.activeRun.runtimeMode === "legacy" &&
+            locked.activeRun.executionStage !== "preparing") {
           const historical = await historicalAdapterType(tx as unknown as Db, locked.activeRun);
           if (historical && !isConversationAdapter(historical)) {
             throw conflict("This agent cannot be interrupted to send queued messages. They will be delivered when its current run ends.",
