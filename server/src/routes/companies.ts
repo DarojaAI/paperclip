@@ -4,7 +4,7 @@ import multer from "multer";
 import { and, count as countFn, eq } from "drizzle-orm";
 import { z } from "zod";
 import type { Db } from "@paperclipai/db";
-import { agents as agentsTable } from "@paperclipai/db";
+import { agents as agentsTable, projects as projectsTable } from "@paperclipai/db";
 import type { CompanyPortabilityImportResult } from "@paperclipai/shared";
 import {
   MAX_ZIP_ENTRY_DECOMPRESSED_BYTES,
@@ -1294,6 +1294,15 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
       if (membership?.status !== "active") {
         throw unprocessable("Budget owner must be an active member of this company");
       }
+    }
+
+    // The default project must exist in this company; `null` clears it.
+    if (typeof body.defaultProjectId === "string") {
+      const [project] = await db
+        .select({ id: projectsTable.id })
+        .from(projectsTable)
+        .where(and(eq(projectsTable.id, body.defaultProjectId), eq(projectsTable.companyId, companyId)));
+      if (!project) throw unprocessable("Default project must be a project in this company");
     }
 
     if (req.actor.type !== "agent") {

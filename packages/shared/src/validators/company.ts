@@ -42,6 +42,7 @@ export const updateCompanySchema = objectWithoutDefaults(
       // PAP-749 task 1d: the budget owner (a user). `null` leaves budget hard
       // stops in the Company view only.
       budgetOwnerUserId: z.string().min(1).nullable().optional(),
+      defaultProjectId: z.string().uuid().nullable().optional(),
       requireBoardApprovalForNewAgents: z.boolean().optional(),
       interactionResolverGovernance: interactionResolverGovernanceSchema.optional(),
       feedbackDataSharingEnabled: z.boolean().optional(),

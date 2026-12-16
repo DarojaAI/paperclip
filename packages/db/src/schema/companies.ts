@@ -27,6 +27,9 @@ export const companies = pgTable(
     // user's "For you" list (Raise limit / Keep paused) while the Company view
     // keeps showing it. Placement only; it grants no authority.
     budgetOwnerUserId: text("budget_owner_user_id"),
+    // Issues created without a project and without a parent land in this project.
+    // No FK: projects reference companies; validated on write in the company route.
+    defaultProjectId: uuid("default_project_id"),
     requireBoardApprovalForNewAgents: boolean("require_board_approval_for_new_agents")
       .notNull()
       .default(false),

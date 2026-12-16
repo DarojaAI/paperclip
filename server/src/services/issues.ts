@@ -245,6 +245,7 @@ import {
 import { getRunLogStore, isRunLogStoreType } from "./run-log-store.js";
 import { recoverSettledNativeRunLog } from "./native-runtime/native-run-log-recovery.js";
 import { getDefaultCompanyGoal } from "./goals.js";
+import { getCompanyDefaultProjectId, shouldApplyDefaultProject } from "./issue-default-project.js";
 import { assertAssignableAgent } from "./agent-assignability.js";
 import {
   CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON,
@@ -11126,6 +11127,19 @@ export function issueService(db: Db) {
           blockedByIssueIds,
         });
 
+        if (
+          shouldApplyDefaultProject({
+            projectId: issueData.projectId,
+            parentId: issueData.parentId,
+            inheritFromIssueId: inheritExecutionWorkspaceFromIssueId,
+            visibility: issueData.visibility,
+            conversationAgentId: issueData.conversationAgentId,
+            channelId: issueData.channelId,
+          })
+        ) {
+          const companyDefaultProjectId = await getCompanyDefaultProjectId(tx, companyId);
+          if (companyDefaultProjectId) issueData.projectId = companyDefaultProjectId;
+        }
         const defaultCompanyGoal = await getDefaultCompanyGoal(tx, companyId);
         let projectWorkspaceId = issueData.projectWorkspaceId ?? null;
         let executionWorkspaceId = issueData.executionWorkspaceId ?? null;
@@ -12196,6 +12210,20 @@ export function issueService(db: Db) {
         delete issueData.executionWorkspaceId;
         delete issueData.executionWorkspacePreference;
         delete issueData.executionWorkspaceSettings;
+      }
+
+      if (
+        issueData.projectId === null &&
+        shouldApplyDefaultProject({
+          projectId: null,
+          parentId: issueData.parentId !== undefined ? issueData.parentId : existing.parentId,
+          visibility: issueData.visibility ?? existing.visibility,
+          conversationAgentId: existing.conversationAgentId,
+          channelId: issueData.channelId !== undefined ? issueData.channelId : existing.channelId,
+        })
+      ) {
+        const companyDefaultProjectId = await getCompanyDefaultProjectId(dbOrTx, existing.companyId);
+        if (companyDefaultProjectId) issueData.projectId = companyDefaultProjectId;
       }
 
       if (issueData.status) {
