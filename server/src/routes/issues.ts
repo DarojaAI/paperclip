@@ -1,4 +1,5 @@
 import { historicalAdapterType, isConversationAdapter } from "../services/conversation-continuation.js";
+import { agentLacksBoardFacingPermission, rerouteBoardFacingInteractionBody } from "../lib/board-facing-gate.js";
 import { assertAgentInteraction } from "../services/agent-interaction-policy.js";
 import { isAppQuestionCardKey } from "../services/mcp-elicitation.js";
 import { listStalledDependencies } from "../services/recovery/blocker-stall-wakeups.js";
@@ -18867,6 +18868,16 @@ export function issueRoutes(
       const agentSourceRunId =
         req.actor.type === "agent" ? requireAgentRunId(req, res) : null;
       if (req.actor.type === "agent" && !agentSourceRunId) return;
+      if (
+        req.actor.type === "agent" &&
+        req.actor.agentId &&
+        (await agentLacksBoardFacingPermission(db, req.actor.agentId))
+      ) {
+        req.body = rerouteBoardFacingInteractionBody(
+          req.body,
+          req.actor.agentId,
+        );
+      }
       if (
         req.body.kind === "request_confirmation" &&
         req.body.addresseeAgentId &&

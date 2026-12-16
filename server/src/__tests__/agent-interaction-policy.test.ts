@@ -132,7 +132,10 @@ describe("agent interaction authorization", () => {
     expect((await db.select().from(agents).where(eq(agents.id, f.actorAgentId)))[0]?.permissions).toEqual({});
     await set(f.targetAgentId, "canReceiveCommentsFromAgents");
     expect((await auth.decide(query)).allowed).toBe(false);
-    expect(cases.map(([key]) => key).sort()).toEqual([...AGENT_INTERACTION_PERMISSION_KEYS].sort());
+    // canCreateBoardFacingInteractions is enforced at route level (lib/board-facing-gate.ts), not via agentInteractionDenial.
+    expect(cases.map(([key]) => key).sort()).toEqual(
+      AGENT_INTERACTION_PERMISSION_KEYS.filter((key) => key !== "canCreateBoardFacingInteractions").sort(),
+    );
   });
 
   it("serializes an authorized mutation with a concurrent human permission change", async () => {
