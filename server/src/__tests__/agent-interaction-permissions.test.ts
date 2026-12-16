@@ -23,6 +23,7 @@ import { agentInteractionPermissionRoutes } from "../routes/agent-interaction-pe
 import { errorHandler } from "../middleware/error-handler.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { agentService } from "../services/agents.js";
+import { BOARD_REQUEST_VETTING_AGENT_ENV, boardFacingRequestGate } from "../services/board-facing-request-gate.js";
 import { preserveAgentInteractionPermissions, assertNoInitialAgentInteractionPermissions } from "../lib/agent-interaction-permissions.js";
 
 const execute = promisify(execFile);
@@ -257,4 +258,34 @@ describe("individual agent interaction permissions", () => {
     expect(await db.select().from(agents).where(and(eq(agents.companyId, f.companyId), eq(agents.name, "Mentioned hire")))).toHaveLength(0);
   });
 
+  describe("board-facing request gate (DAR-5281)", () => {
+    async function gateSeed(interactions: Record<string, boolean> | undefined, withManager = true) {
+      const companyId = randomUUID(), cto = randomUUID(), manager = randomUUID(), agentId = randomUUID();
+      await db.insert(companies).values({ id: companyId, name: "Gate", issuePrefix: `G${companyId.slice(0, 6)}` });
+      await db.insert(agents).values([cto, manager].map(id => ({ id, companyId, name: id, adapterType: "process", status: "idle", permissions: {} })));
+      await db.insert(agents).values({ id: agentId, companyId, name: "Pip", adapterType: "process", status: "idle",
+        reportsTo: withManager ? manager : null, permissions: interactions ? { interactions } : {} });
+      return { companyId, cto, manager, agentId };
+    }
+
+    it("leaves agents unrestricted by default", async () => {
+      const f = await gateSeed(undefined);
+      expect(await boardFacingRequestGate(db, f.companyId, f.agentId, {})).toEqual({ restricted: false, vettingAgentId: null });
+    });
+
+    it("routes a restricted agent to the configured vetting agent before its manager", async () => {
+      const f = await gateSeed({ canCreateBoardFacingRequests: false });
+      expect(await boardFacingRequestGate(db, f.companyId, f.agentId, { [BOARD_REQUEST_VETTING_AGENT_ENV]: f.cto }))
+        .toEqual({ restricted: true, vettingAgentId: f.cto });
+    });
+
+    it("falls back to the manager, and to none for a foreign vetting agent", async () => {
+      const f = await gateSeed({ canCreateBoardFacingRequests: false });
+      expect(await boardFacingRequestGate(db, f.companyId, f.agentId, {}))
+        .toEqual({ restricted: true, vettingAgentId: f.manager });
+      const lone = await gateSeed({ canCreateBoardFacingRequests: false }, false);
+      expect(await boardFacingRequestGate(db, lone.companyId, lone.agentId, { [BOARD_REQUEST_VETTING_AGENT_ENV]: f.cto }))
+        .toEqual({ restricted: true, vettingAgentId: null });
+    });
+  });
 });
