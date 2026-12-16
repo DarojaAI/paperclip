@@ -1,4 +1,5 @@
 import { historicalAdapterType, isConversationAdapter } from "../services/conversation-continuation.js";
+import { boardFacingInteractionDenied, boardFacingRequestGate } from "../services/board-facing-request-gate.js";
 import { assertAgentInteraction } from "../services/agent-interaction-policy.js";
 import { isAppQuestionCardKey } from "../services/mcp-elicitation.js";
 import { listStalledDependencies } from "../services/recovery/blocker-stall-wakeups.js";
@@ -18867,6 +18868,13 @@ export function issueRoutes(
       const agentSourceRunId =
         req.actor.type === "agent" ? requireAgentRunId(req, res) : null;
       if (req.actor.type === "agent" && !agentSourceRunId) return;
+      if (req.actor.type === "agent" && actor.agentId) {
+        const gate = await boardFacingRequestGate(db, issue.companyId, actor.agentId);
+        if (gate.restricted) {
+          if (!gate.vettingAgentId) boardFacingInteractionDenied();
+          req.body.addresseeAgentId = gate.vettingAgentId;
+        }
+      }
       if (
         req.body.kind === "request_confirmation" &&
         req.body.addresseeAgentId &&

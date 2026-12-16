@@ -12,6 +12,9 @@ export const AGENT_INTERACTION_PERMISSION_KEYS = [
   "canReceiveTaskEditsFromAgents",
   "canConfigureOtherAgents",
   "canReceiveConfigurationChangesFromAgents",
+  // false: the server reroutes this agent's thread interactions to a vetting
+  // agent and refuses its approvals, so nothing it files reaches the board.
+  "canCreateBoardFacingRequests",
 ] as const;
 
 export type AgentInteractionPermissionKey = (typeof AGENT_INTERACTION_PERMISSION_KEYS)[number];
