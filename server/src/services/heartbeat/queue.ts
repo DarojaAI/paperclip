@@ -2852,6 +2852,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         && opts.requestedByActorType === "user" && source === "on_demand") ||
       hasInteractionContinuationWakeContext(enrichedContextSnapshot) ||
       reason === CHAT_COMPLETION_WAKE_REASON || isManualContextCompactionWake() ||
+      // Scheduler-issued monitor wakes must reach a waiting chat (DAR-4731).
+      (source === "automation" && (reason === "issue_monitor_due" || reason === "issue_monitor_recovery")) ||
       isHumanAnnotationQuestionWake(),
     );
     // Keep each request's own server-derived origin, including coalesced wakes.

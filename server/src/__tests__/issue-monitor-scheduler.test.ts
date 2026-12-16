@@ -309,6 +309,29 @@ describeEmbeddedPostgres("issue monitor scheduler", () => {
     expect(activity).toContain("issue.monitor_triggered");
   });
 
+  it("wakes the assignee once for a due monitor on a waiting chat issue (DAR-4731)", async () => {
+    const { issueId, agentId } = await seedFixture({ issueStatus: "in_review" });
+    await db.update(issues).set({
+      conversationAgentId: agentId,
+      conversationUserId: "chat-operator",
+      conversationSessionGeneration: 0,
+      conversationState: "waiting",
+    }).where(eq(issues.id, issueId));
+    const heartbeat = heartbeatService(db);
+
+    const result = await heartbeat.tickIssueMonitors(new Date("2026-04-11T12:31:00.000Z"));
+    expect(result.triggered).toBe(1);
+    // A second tick must not re-defer or re-trigger.
+    await heartbeat.tickIssueMonitors(new Date("2026-04-11T12:32:00.000Z"));
+
+    const wakeups = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, agentId));
+    expect(wakeups.filter((row) => row.reason === "issue_monitor_due")).toHaveLength(1);
+    const activity = await db.select().from(activityLog).where(eq(activityLog.entityId, issueId))
+      .then((rows) => rows.map((row) => row.action));
+    expect(activity.filter((a) => a === "issue.monitor_triggered")).toHaveLength(1);
+    expect(activity).not.toContain("issue.monitor_deferred");
+  });
+
   it("preserves a due monitor through native execution and dispatches once after release", async () => {
     const { companyId, issueId, agentId, nextCheckAt } = await seedFixture();
     const runId = randomUUID();
