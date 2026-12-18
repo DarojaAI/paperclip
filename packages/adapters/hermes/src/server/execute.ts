@@ -20,6 +20,7 @@
 
 import fs from "node:fs/promises";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 import type {
   AdapterExecutionContext,
@@ -33,12 +34,23 @@ import {
   buildRuntimeToolsEnv,
   renderTemplate,
   ensureAbsoluteDirectory,
+  readPaperclipRuntimeSkillEntries,
   DEFAULT_PAPERCLIP_AGENT_PROMPT_TEMPLATE,
   joinPromptSections,
   selectPaperclipPromptSections,
   stringifyPaperclipWakePayload,
   isPaperclipRecoveryWakePayload,
 } from "@paperclipai/adapter-utils/server-utils";
+
+import {
+  parseLocalProcessFilesystemScope,
+  parseLocalProcessNetworkAllowlist,
+  parseLocalProcessNetworkScope,
+  parseLocalProcessSandboxExtraPaths,
+  type LocalProcessSandboxAccess,
+  type LocalProcessSandboxOptions,
+  type LocalProcessSandboxPath,
+} from "@paperclipai/adapter-utils/local-process-sandbox";
 
 import {
   HERMES_CLI,
@@ -52,7 +64,9 @@ import {
   detectModel,
   resolveProvider,
 } from "./detect-model.js";
-import { reconcileHermesPaperclipSkills } from "./skills.js";
+import { reconcileHermesPaperclipSkills, resolveHermesHome } from "./skills.js";
+
+const __moduleDir = path.dirname(fileURLToPath(import.meta.url));
 
 // ---------------------------------------------------------------------------
 // Config helpers
@@ -83,6 +97,228 @@ function cfgEnvString(v: unknown): string | undefined {
 
 export function resolveHermesCommand(config: Record<string, unknown>): string {
   return cfgString(config.hermesCommand) || cfgString(config.command) || HERMES_CLI;
+}
+
+// ---------------------------------------------------------------------------
+// Local process confinement (DAR-6607, security verdict on DAR-6620)
+// ---------------------------------------------------------------------------
+
+async function pathExists(candidate: string): Promise<boolean> {
+  try {
+    await fs.stat(candidate);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function resolveExecutableOnPath(
+  command: string,
+  cwd: string,
+  env: Record<string, string>,
+): Promise<string> {
+  if (path.isAbsolute(command)) return command;
+  if (command.includes("/")) return path.resolve(cwd, command);
+  for (const dir of (env.PATH ?? "").split(path.delimiter)) {
+    if (!dir) continue;
+    const candidate = path.join(dir, command);
+    try {
+      const stat = await fs.stat(candidate);
+      if (stat.isFile()) return candidate;
+    } catch {
+      // try the next PATH entry
+    }
+  }
+  return path.resolve(cwd, command);
+}
+
+async function readShebangInterpreter(executablePath: string): Promise<string | null> {
+  let handle: Awaited<ReturnType<typeof fs.open>> | null = null;
+  try {
+    handle = await fs.open(executablePath, "r");
+    const buffer = Buffer.alloc(512);
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+    const head = buffer.subarray(0, bytesRead).toString("utf8");
+    if (!head.startsWith("#!")) return null;
+    const interpreter = head.slice(2).split(/\s+/).find((part) => part && !part.startsWith("-"));
+    return interpreter && path.isAbsolute(interpreter) ? interpreter : null;
+  } catch {
+    return null;
+  } finally {
+    await handle?.close().catch(() => undefined);
+  }
+}
+
+async function collectSymlinkPaths(targetPath: string): Promise<string[]> {
+  const links: string[] = [];
+  const absolute = path.resolve(targetPath);
+  const root = path.parse(absolute).root;
+  let current = root;
+  let parts = absolute.slice(root.length).split(path.sep).filter(Boolean);
+  let hops = 0;
+  while (parts.length > 0 && hops < 16) {
+    const next = path.join(current, parts[0]);
+    let stat: Awaited<ReturnType<typeof fs.lstat>>;
+    try {
+      stat = await fs.lstat(next);
+    } catch {
+      break;
+    }
+    if (stat.isSymbolicLink()) {
+      links.push(next);
+      const link = await fs.readlink(next).catch(() => null);
+      if (!link) break;
+      const resolvedTarget = path.resolve(path.dirname(next), link);
+      const rest = parts.slice(1);
+      const joined = rest.length ? path.join(resolvedTarget, ...rest) : resolvedTarget;
+      parts = joined.startsWith(root) ? joined.slice(root.length).split(path.sep).filter(Boolean) : [];
+      current = root;
+      hops += 1;
+      continue;
+    }
+    current = next;
+    parts = parts.slice(1);
+  }
+  return links;
+}
+
+/**
+ * Read-only host paths the Hermes CLI needs inside the Bubblewrap sandbox:
+ * the resolved executable directory, the installed tool/package root (uv tool
+ * venv with pyvenv.cfg, pipx venv, or node package), and the Python
+ * interpreter prefix when the CLI entrypoint is a Python script (the uv or
+ * system CPython directory that holds the stdlib).
+ */
+async function resolveHermesRuntimeReadPaths(
+  hermesCommand: string,
+  cwd: string,
+  env: Record<string, string>,
+): Promise<LocalProcessSandboxPath[]> {
+  const paths = new Map<string, LocalProcessSandboxPath>();
+  const add = (candidate: string | null | undefined, access: LocalProcessSandboxAccess = "ro") => {
+    if (!candidate) return;
+    const normalized = path.resolve(candidate);
+    if (!paths.has(normalized)) paths.set(normalized, { path: normalized, access });
+  };
+
+  const resolvedCommand = await resolveExecutableOnPath(hermesCommand, cwd, env);
+  const realCommand = await fs.realpath(resolvedCommand).catch(() => resolvedCommand);
+  add(path.dirname(resolvedCommand));
+  add(path.dirname(realCommand));
+
+  let current = path.dirname(realCommand);
+  for (let depth = 0; depth < 6; depth += 1) {
+    if (
+      (await pathExists(path.join(current, "pyvenv.cfg"))) ||
+      (await pathExists(path.join(current, "package.json")))
+    ) {
+      add(current);
+      break;
+    }
+    const parent = path.dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+
+  const interpreter = await readShebangInterpreter(realCommand);
+  if (interpreter && path.basename(interpreter) !== "env") {
+    const realInterpreter = await fs.realpath(interpreter).catch(() => interpreter);
+    add(path.dirname(interpreter));
+    add(path.dirname(realInterpreter));
+    let prefix = path.dirname(path.dirname(realInterpreter));
+    for (let depth = 0; depth < 4; depth += 1) {
+      if (prefix !== "/" && await pathExists(path.join(prefix, "lib"))) {
+        add(prefix);
+        break;
+      }
+      const parent = path.dirname(prefix);
+      if (parent === prefix) break;
+      prefix = parent;
+    }
+    // Mount symlink locations in the interpreter's path chain (for example
+    // uv's cpython-3.13-linux-x86_64-gnu -> cpython-3.13.13-... alias) that
+    // are not already inside an earlier mount, so the kernel resolves the
+    // shebang path inside the sandbox.
+    for (const symlinkPath of await collectSymlinkPaths(interpreter)) {
+      const normalized = path.resolve(symlinkPath);
+      if (Array.from(paths.keys()).some((mounted) => isSameOrInside(normalized, mounted))) continue;
+      add(normalized);
+    }
+  }
+
+  return Array.from(paths.values());
+}
+
+function isSameOrInside(candidate: string, parent: string): boolean {
+  const relative = path.relative(parent, candidate);
+  return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+}
+
+/**
+ * Build the Bubblewrap sandbox options for a Hermes run when filesystemScope
+ * and/or networkScope is configured. Returns null when neither scope is set.
+ *
+ * Managed mounts (all named explicitly for security review):
+ * - HERMES_HOME (default ~/.hermes): rw (config, skills, sessions, memory, tools)
+ * - resolved Hermes executable dir, tool/package root, Python interpreter prefix: ro
+ * - configured instructionsFilePath directory: ro
+ * - Paperclip runtime skill sources: ro
+ * - config.filesystemExtraPaths (e.g. the agent's own /var/lib/agent-gh/creds/<id>): ro by default
+ * - workspace: rw (built into the shared sandbox builder)
+ */
+export async function resolveHermesLocalProcessSandboxOptions(input: {
+  config: Record<string, unknown>;
+  cwd: string;
+  env: Record<string, string>;
+}): Promise<LocalProcessSandboxOptions | null> {
+  const { config, cwd, env } = input;
+  const filesystemScope = parseLocalProcessFilesystemScope(config.filesystemScope);
+  const networkScope = parseLocalProcessNetworkScope(config.networkScope);
+  if (!filesystemScope && !networkScope) return null;
+
+  const workspaceDir = path.resolve(cwd);
+  const hermesHome = resolveHermesHome(config);
+  const managedPaths: LocalProcessSandboxPath[] = [{ path: hermesHome, access: "rw" }];
+  const addManaged = (candidate: LocalProcessSandboxPath) => {
+    const normalized = path.resolve(candidate.path);
+    if (candidate.access !== "rw" && isSameOrInside(normalized, hermesHome)) return;
+    if (managedPaths.some((entry) => path.resolve(entry.path) === normalized)) return;
+    managedPaths.push({ path: normalized, access: candidate.access });
+  };
+
+  for (const entry of await resolveHermesRuntimeReadPaths(resolveHermesCommand(config), workspaceDir, env)) {
+    addManaged(entry);
+  }
+
+  const instructionsFilePath = cfgString(config.instructionsFilePath);
+  if (instructionsFilePath) {
+    const instructionsDir = path.dirname(path.resolve(instructionsFilePath));
+    if (await pathExists(instructionsDir)) {
+      addManaged({ path: instructionsDir, access: "ro" });
+    }
+  }
+
+  for (const entry of await readPaperclipRuntimeSkillEntries(config, __moduleDir).catch(() => [])) {
+    if (entry.source && await pathExists(entry.source)) {
+      addManaged({ path: entry.source, access: "ro" });
+    }
+  }
+
+  const networkTrustedUrls = [env.PAPERCLIP_API_URL].filter(
+    (value): value is string => typeof value === "string" && value.length > 0,
+  );
+
+  return {
+    workspaceDir,
+    filesystemScope,
+    managedPaths,
+    extraPaths: parseLocalProcessSandboxExtraPaths(config.filesystemExtraPaths),
+    homeDir: filesystemScope ? path.dirname(hermesHome) : null,
+    networkScope,
+    networkAllowlist: parseLocalProcessNetworkAllowlist(config.networkAllowlist),
+    networkTrustedUrls,
+    command: cfgString(config.filesystemSandboxCommand) || "bwrap",
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -551,7 +787,7 @@ export async function execute(
     ? cfgString((workspace as Record<string, unknown>).cwd)
     : undefined;
   const cwd =
-    cfgString(config.cwd) || workspaceCwd || cfgString(ctx.config?.workspaceDir) || ".";
+    path.resolve(cfgString(config.cwd) || workspaceCwd || cfgString(ctx.config?.workspaceDir) || ".");
   try {
     await ensureAbsoluteDirectory(cwd);
   } catch {
@@ -594,14 +830,46 @@ export async function execute(
     return ctx.onLog(stream, chunk);
   };
 
-  const result = await runChildProcess(ctx.runId, hermesCmd, args, {
+  const localProcessSandbox = await resolveHermesLocalProcessSandboxOptions({
+    config,
     cwd,
     env,
-    timeoutSec,
-    graceSec,
-    onLog: wrappedOnLog,
-    onSpawn: ctx.onSpawn,
   });
+  if (localProcessSandbox) {
+    const scopes = [
+      localProcessSandbox.filesystemScope ? "workspace filesystem" : null,
+      localProcessSandbox.networkScope ? `${localProcessSandbox.networkScope} network` : null,
+    ]
+      .filter(Boolean)
+      .join(" and ");
+    await ctx.onLog("stdout", `[hermes] Confining Hermes with ${scopes} scope.\n`);
+  }
+
+  let result: Awaited<ReturnType<typeof runChildProcess>>;
+  try {
+    result = await runChildProcess(ctx.runId, hermesCmd, args, {
+      cwd,
+      env,
+      timeoutSec,
+      graceSec,
+      onLog: wrappedOnLog,
+      onSpawn: ctx.onSpawn,
+      localProcessSandbox,
+    });
+  } catch (err) {
+    // Fail closed: a sandbox that cannot start must never fall back to an
+    // unconfined Hermes process.
+    const reason = err instanceof Error ? err.message : String(err);
+    await ctx.onLog("stderr", `[hermes] Confined start failed: ${reason}\n`);
+    return {
+      exitCode: 1,
+      signal: null,
+      timedOut: false,
+      provider: resolvedProvider,
+      model,
+      errorMessage: reason,
+    };
+  }
 
   // ── Parse output ───────────────────────────────────────────────────────
   const parsed = parseHermesOutput(result.stdout || "", result.stderr || "");

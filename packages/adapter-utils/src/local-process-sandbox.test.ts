@@ -100,8 +100,43 @@ describe("local process sandbox", () => {
     expect(target.args).toContain("--tmpfs");
     expect(target.args).toContain(workspace);
     expect(target.args).toContain(managedHome);
+    expect(target.args).toEqual(expect.arrayContaining(["--remount-ro", "/"]));
+    const workspaceBindIndex = target.args.findIndex(
+      (arg, index) => arg === "--bind" && target.args[index + 1] === workspace && target.args[index + 2] === workspace,
+    );
+    expect(workspaceBindIndex).toBeGreaterThanOrEqual(0);
+    expect(target.args.indexOf("--remount-ro")).toBeGreaterThan(workspaceBindIndex);
     expect(target.args.slice(-3)).toEqual([process.execPath, "-e", "console.log('ok')"]);
   });
+
+  it.runIf(Boolean(process.env.PAPERCLIP_TEST_BWRAP))(
+    "rejects writes to the sandbox root and /etc",
+    async () => {
+      const workspace = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-fs-root-ro-"));
+      cleanup.push(workspace);
+      const result = await runChildProcess(
+        "fs-sandbox-root-ro-test",
+        process.execPath,
+        [
+          "-e",
+          "const fs=require('node:fs');let wrote=0;for(const p of ['/root-write-test','/etc/root-write-test']){try{fs.writeFileSync(p,'x');wrote++;}catch{}}process.exit(wrote);",
+        ],
+        {
+          cwd: workspace,
+          env: {},
+          timeoutSec: 10,
+          graceSec: 1,
+          onLog: async () => {},
+          localProcessSandbox: {
+            workspaceDir: workspace,
+            filesystemScope: "workspace",
+            command: process.env.PAPERCLIP_TEST_BWRAP,
+          },
+        },
+      );
+      expect(result.exitCode).toBe(0);
+    },
+  );
 
   it.runIf(process.platform === "linux")("mounts /usr before the compatibility symlink targets", async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-fs-usr-order-"));
