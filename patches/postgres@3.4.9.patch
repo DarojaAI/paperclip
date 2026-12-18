@@ -1,8 +1,73 @@
+diff --git a/cf/src/connection.js b/cf/src/connection.js
+index 8e79170..30cff8a 100644
+--- a/cf/src/connection.js
++++ b/cf/src/connection.js
+@@ -159,6 +159,13 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+     if (terminated)
+       return queryError(q, Errors.connection('CONNECTION_DESTROYED', options))
+ 
++    // The connection lost its socket (backend death, network close, shutdown) and has
++    // not reconnected yet. Reserved connections keep routing queries here, and
++    // buffering their frames would schedule a flush with nowhere to write. Refuse up
++    // front the same way `terminated` does, so the query settles immediately.
++    if (socket === null)
++      return queryError(q, Errors.connection('CONNECTION_CLOSED', options, socket))
++
+     if (stream)
+       return queryError(q, Errors.generic('COPY_IN_PROGRESS', 'You cannot execute queries during copy'))
+ 
+@@ -254,6 +261,16 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+   }
+ 
+   function nextWrite(fn) {
++    if (socket === null) {
++      // The connection closed between this write being scheduled and the
++      // immediate firing (or a caller raced the close handler). The close
++      // path has already settled every in-flight query, so the buffered
++      // bytes have nowhere to go: drop them instead of crashing the
++      // process from a timer callback with no try/catch above it.
++      nextWriteTimer !== null && clearImmediate(nextWriteTimer)
++      chunk = nextWriteTimer = null
++      return false
++    }
+     const x = socket.write(chunk, fn)
+     nextWriteTimer !== null && clearImmediate(nextWriteTimer)
+     chunk = nextWriteTimer = null
+@@ -427,6 +444,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+       error(Errors.connection('CONNECTION_DESTROYED', options))
+ 
+     clearImmediate(nextWriteTimer)
++    chunk = nextWriteTimer = null
+     if (socket) {
+       socket.removeListener('data', data)
+       socket.removeListener('connect', connected)
+@@ -440,6 +458,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+     remaining = 0
+     incomings = null
+     clearImmediate(nextWriteTimer)
++    chunk = nextWriteTimer = null
+     socket.removeListener('data', data)
+     socket.removeListener('connect', connected)
+     idleTimer.cancel()
 diff --git a/cjs/src/connection.js b/cjs/src/connection.js
-index 07f6716702ac888215c86ad6e0071aaf55ae519c..3ecac096b4d757364d4a9b33add6ded4eecbd80f 100644
+index 07f6716..b56b933 100644
 --- a/cjs/src/connection.js
 +++ b/cjs/src/connection.js
-@@ -173,8 +173,8 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -157,6 +157,13 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+     if (terminated)
+       return queryError(q, Errors.connection('CONNECTION_DESTROYED', options))
+ 
++    // The connection lost its socket (backend death, network close, shutdown) and has
++    // not reconnected yet. Reserved connections keep routing queries here, and
++    // buffering their frames would schedule a flush with nowhere to write. Refuse up
++    // front the same way `terminated` does, so the query settles immediately.
++    if (socket === null)
++      return queryError(q, Errors.connection('CONNECTION_CLOSED', options, socket))
++
+     if (stream)
+       return queryError(q, Errors.generic('COPY_IN_PROGRESS', 'You cannot execute queries during copy'))
+ 
+@@ -173,8 +180,8 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
        return write(toBuffer(q))
          && !q.describeFirst
          && !q.cursorFn
@@ -12,7 +77,24 @@ index 07f6716702ac888215c86ad6e0071aaf55ae519c..3ecac096b4d757364d4a9b33add6ded4
      } catch (error) {
        sent.length === 0 && write(Sync)
        errored(error)
-@@ -330,6 +330,8 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -252,6 +259,16 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+   }
+ 
+   function nextWrite(fn) {
++    if (socket === null) {
++      // The connection closed between this write being scheduled and the
++      // immediate firing (or a caller raced the close handler). The close
++      // path has already settled every in-flight query, so the buffered
++      // bytes have nowhere to go: drop them instead of crashing the
++      // process from a timer callback with no try/catch above it.
++      nextWriteTimer !== null && clearImmediate(nextWriteTimer)
++      chunk = nextWriteTimer = null
++      return false
++    }
+     const x = socket.write(chunk, fn)
+     nextWriteTimer !== null && clearImmediate(nextWriteTimer)
+     chunk = nextWriteTimer = null
+@@ -330,6 +347,8 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
        remaining = 0
        incomings = null
      }
@@ -21,7 +103,7 @@ index 07f6716702ac888215c86ad6e0071aaf55ae519c..3ecac096b4d757364d4a9b33add6ded4
    }
  
    async function connect() {
-@@ -351,7 +353,13 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -351,7 +370,13 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
        return socket.connect(options.path)
  
      socket.ssl = ssl
@@ -36,7 +118,15 @@ index 07f6716702ac888215c86ad6e0071aaf55ae519c..3ecac096b4d757364d4a9b33add6ded4
      socket.host = host[hostIndex]
      socket.port = port[hostIndex]
  
-@@ -438,6 +446,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -425,6 +450,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+       error(Errors.connection('CONNECTION_DESTROYED', options))
+ 
+     clearImmediate(nextWriteTimer)
++    chunk = nextWriteTimer = null
+     if (socket) {
+       socket.removeListener('data', data)
+       socket.removeListener('connect', connected)
+@@ -438,6 +464,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
      remaining = 0
      incomings = null
      clearImmediate(nextWriteTimer)
@@ -44,7 +134,7 @@ index 07f6716702ac888215c86ad6e0071aaf55ae519c..3ecac096b4d757364d4a9b33add6ded4
      socket.removeListener('data', data)
      socket.removeListener('connect', connected)
      idleTimer.cancel()
-@@ -451,6 +460,9 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -451,6 +478,9 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
        return reconnect()
  
      !hadError && (query || sent.length) && error(Errors.connection('CONNECTION_CLOSED', options, socket))
@@ -55,7 +145,7 @@ index 07f6716702ac888215c86ad6e0071aaf55ae519c..3ecac096b4d757364d4a9b33add6ded4
      hadError && options.shared.retries++
      delay = (typeof backoff === 'function' ? backoff(options.shared.retries) : backoff) * 1000
 diff --git a/cjs/src/index.js b/cjs/src/index.js
-index f09c61c7e998f411560b95c9a8e1ed6a97972c11..5ae05848b627d4e7b849eb093a3d9ceb7f922b6d 100644
+index f09c61c..5ae0584 100644
 --- a/cjs/src/index.js
 +++ b/cjs/src/index.js
 @@ -216,8 +216,19 @@ function Postgres(a, b) {
@@ -126,7 +216,7 @@ index f09c61c7e998f411560b95c9a8e1ed6a97972c11..5ae05848b627d4e7b849eb093a3d9ceb
      parameters      : {},
      shared          : { retries: 0, typeArrayMap: {} },
 diff --git a/cjs/src/queue.js b/cjs/src/queue.js
-index 8438f5da92cf7637d98a33491d75c75b1c817c25..1c9a330fa173ecae84219055368cf630feadbda2 100644
+index 8438f5d..1c9a330 100644
 --- a/cjs/src/queue.js
 +++ b/cjs/src/queue.js
 @@ -9,10 +9,10 @@ function Queue(initial = []) {
@@ -154,10 +244,24 @@ index 8438f5da92cf7637d98a33491d75c75b1c817c25..1c9a330fa173ecae84219055368cf630
          xs[index - 1] = undefined
        }
 diff --git a/src/connection.js b/src/connection.js
-index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..a5057f0d1b03898b4c22b8711498871f200cce69 100644
+index 1b1cccd..a29ba96 100644
 --- a/src/connection.js
 +++ b/src/connection.js
-@@ -173,8 +173,8 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -157,6 +157,13 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+     if (terminated)
+       return queryError(q, Errors.connection('CONNECTION_DESTROYED', options))
+ 
++    // The connection lost its socket (backend death, network close, shutdown) and has
++    // not reconnected yet. Reserved connections keep routing queries here, and
++    // buffering their frames would schedule a flush with nowhere to write. Refuse up
++    // front the same way `terminated` does, so the query settles immediately.
++    if (socket === null)
++      return queryError(q, Errors.connection('CONNECTION_CLOSED', options, socket))
++
+     if (stream)
+       return queryError(q, Errors.generic('COPY_IN_PROGRESS', 'You cannot execute queries during copy'))
+ 
+@@ -173,8 +180,8 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
        return write(toBuffer(q))
          && !q.describeFirst
          && !q.cursorFn
@@ -167,7 +271,24 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..a5057f0d1b03898b4c22b8711498871f
      } catch (error) {
        sent.length === 0 && write(Sync)
        errored(error)
-@@ -330,6 +330,8 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -252,6 +259,16 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+   }
+ 
+   function nextWrite(fn) {
++    if (socket === null) {
++      // The connection closed between this write being scheduled and the
++      // immediate firing (or a caller raced the close handler). The close
++      // path has already settled every in-flight query, so the buffered
++      // bytes have nowhere to go: drop them instead of crashing the
++      // process from a timer callback with no try/catch above it.
++      nextWriteTimer !== null && clearImmediate(nextWriteTimer)
++      chunk = nextWriteTimer = null
++      return false
++    }
+     const x = socket.write(chunk, fn)
+     nextWriteTimer !== null && clearImmediate(nextWriteTimer)
+     chunk = nextWriteTimer = null
+@@ -330,6 +347,8 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
        remaining = 0
        incomings = null
      }
@@ -176,7 +297,7 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..a5057f0d1b03898b4c22b8711498871f
    }
  
    async function connect() {
-@@ -351,7 +353,13 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -351,7 +370,13 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
        return socket.connect(options.path)
  
      socket.ssl = ssl
@@ -191,7 +312,15 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..a5057f0d1b03898b4c22b8711498871f
      socket.host = host[hostIndex]
      socket.port = port[hostIndex]
  
-@@ -438,6 +446,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -425,6 +450,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+       error(Errors.connection('CONNECTION_DESTROYED', options))
+ 
+     clearImmediate(nextWriteTimer)
++    chunk = nextWriteTimer = null
+     if (socket) {
+       socket.removeListener('data', data)
+       socket.removeListener('connect', connected)
+@@ -438,6 +464,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
      remaining = 0
      incomings = null
      clearImmediate(nextWriteTimer)
@@ -199,7 +328,7 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..a5057f0d1b03898b4c22b8711498871f
      socket.removeListener('data', data)
      socket.removeListener('connect', connected)
      idleTimer.cancel()
-@@ -451,6 +460,9 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -451,6 +478,9 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
        return reconnect()
  
      !hadError && (query || sent.length) && error(Errors.connection('CONNECTION_CLOSED', options, socket))
@@ -210,7 +339,7 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..a5057f0d1b03898b4c22b8711498871f
      hadError && options.shared.retries++
      delay = (typeof backoff === 'function' ? backoff(options.shared.retries) : backoff) * 1000
 diff --git a/src/index.js b/src/index.js
-index c7fba3dace20173f4cb13f3f138bb6d213b43683..59fcbc0d44e709e86abdf34e47ad6bc98a9e6974 100644
+index c7fba3d..59fcbc0 100644
 --- a/src/index.js
 +++ b/src/index.js
 @@ -216,8 +216,19 @@ function Postgres(a, b) {
@@ -281,7 +410,7 @@ index c7fba3dace20173f4cb13f3f138bb6d213b43683..59fcbc0d44e709e86abdf34e47ad6bc9
      parameters      : {},
      shared          : { retries: 0, typeArrayMap: {} },
 diff --git a/src/queue.js b/src/queue.js
-index c4ef97164f057db99dce1b9af3401dbb1af37e31..46e7ade55c0a3250137a21117c03ce9166b40bc2 100644
+index c4ef971..46e7ade 100644
 --- a/src/queue.js
 +++ b/src/queue.js
 @@ -9,10 +9,10 @@ function Queue(initial = []) {
