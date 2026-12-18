@@ -797,6 +797,59 @@ describe("issue thread interaction routes", () => {
     );
   }, 10_000);
 
+  describe("board-facing gate (canCreateBoardFacingInteractions)", () => {
+    const CTO = "22fa9c01-eee7-46e2-8730-63546ee3e0f8";
+    const issuePath = "/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/interactions";
+    const agentActor = { type: "agent", agentId: CREATED_AGENT_ID, companyId: "company-1", runId: RUN_1 };
+    const askBody = {
+      kind: "ask_user_questions",
+      resolverPolicy: "human_only",
+      payload: { version: 1, questions: [{ id: "q", prompt: "Q?", selectionMode: "single",
+        options: [{ id: "a", label: "A" }] }] },
+    };
+    async function withPermissions<T>(permissions: unknown, fn: () => Promise<T>) {
+      const original = mockDbSelectWhere.getMockImplementation();
+      const rows = [{ companyId: "company-1", agentId: CREATED_AGENT_ID, contextSnapshot: null, permissions }];
+      const chain: Record<string, unknown> = {
+        then: (ok: (r: unknown[]) => unknown, bad?: (r: unknown) => unknown) => Promise.resolve(rows).then(ok, bad),
+      };
+      chain.limit = () => chain;
+      mockDbSelectWhere.mockImplementation((() => chain) as never);
+      try { return await fn(); } finally { mockDbSelectWhere.mockImplementation(original as never); }
+    }
+
+    it("reroutes a restricted agent's question to the CTO and drops the human-only policy", async () => {
+      mockInteractionService.create.mockClear();
+      const res = await withPermissions({ interactions: { canCreateBoardFacingInteractions: false } },
+        async () => request(await createApp(agentActor)).post(issuePath).send({ ...askBody, addresseeUserId: "u1" }));
+      expect(res.status, res.text).toBe(201);
+      const input = mockInteractionService.create.mock.calls[0]![1] as Record<string, unknown>;
+      expect(input.addresseeAgentId).toBe(CTO);
+      expect(input.addresseeUserId).toBeNull();
+      expect(input.resolverPolicy).toBeUndefined();
+    });
+
+    it("leaves an unrestricted agent's interaction unchanged", async () => {
+      mockInteractionService.create.mockClear();
+      const res = await withPermissions({ interactions: { canMentionAgents: true } },
+        async () => request(await createApp(agentActor)).post(issuePath).send(askBody));
+      expect(res.status, res.text).toBe(201);
+      const input = mockInteractionService.create.mock.calls[0]![1] as Record<string, unknown>;
+      expect(input.addresseeAgentId).toBeUndefined();
+      expect(input.resolverPolicy).toBe("human_only");
+    });
+
+    it("leaves a board user's interaction unchanged", async () => {
+      mockInteractionService.create.mockClear();
+      const res = await withPermissions({ interactions: { canCreateBoardFacingInteractions: false } },
+        async () => request(await createApp()).post(issuePath).send(askBody));
+      expect(res.status, res.text).toBe(201);
+      const input = mockInteractionService.create.mock.calls[0]![1] as Record<string, unknown>;
+      expect(input.addresseeAgentId).toBeUndefined();
+      expect(input.resolverPolicy).toBe("human_only");
+    });
+  });
+
   it("records a board dismissal without resolving or waking, and denies agent dismissal", async () => {
     mockInteractionService.dismissInteraction.mockResolvedValue({ id: "request-1", kind: "request_confirmation", status: "pending", dismissedAt: "2026-10-22T12:00:00Z" });
     const path = "/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/interactions/request-1/dismiss";

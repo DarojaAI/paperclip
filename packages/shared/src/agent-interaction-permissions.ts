@@ -12,6 +12,7 @@ export const AGENT_INTERACTION_PERMISSION_KEYS = [
   "canReceiveTaskEditsFromAgents",
   "canConfigureOtherAgents",
   "canReceiveConfigurationChangesFromAgents",
+  "canCreateBoardFacingInteractions",
 ] as const;
 
 export type AgentInteractionPermissionKey = (typeof AGENT_INTERACTION_PERMISSION_KEYS)[number];
