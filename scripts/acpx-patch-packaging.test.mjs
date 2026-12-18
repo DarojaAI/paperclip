@@ -433,9 +433,23 @@ test("published packages preserve the patched embedded-postgres runtime", () => 
     rootPackage.pnpm.patchedDependencies["embedded-postgres@18.1.0-beta.16"],
     "patches/embedded-postgres@18.1.0-beta.16.patch",
   );
-  assert.deepEqual(dbPackage.bundleDependencies, ["embedded-postgres"]);
+  assert.deepEqual(dbPackage.bundleDependencies, ["embedded-postgres", "postgres"]);
   assert.equal(bundledCliNpmDependencies.has("embedded-postgres"), true);
   assert.equal(cliEsbuildConfig.external.includes("embedded-postgres"), false);
+});
+
+test("published packages preserve the patched postgres driver runtime", () => {
+  assert.equal(
+    rootPackage.pnpm.patchedDependencies["postgres@3.4.9"],
+    "patches/postgres@3.4.9.patch",
+  );
+  // npm ignores pnpm patchedDependencies, so the driver must be pinned and
+  // bundled into @paperclipai/db (and into the CLI bundle) or the shipped
+  // payload gets an unpatched newer 3.4.x.
+  assert.equal(dbPackage.dependencies.postgres, "3.4.9");
+  assert.ok(dbPackage.bundleDependencies.includes("postgres"));
+  assert.equal(bundledCliNpmDependencies.has("postgres"), true);
+  assert.equal(cliEsbuildConfig.external.includes("postgres"), false);
 });
 
 test("bundled package staging materializes publishConfig entrypoints", () => {
