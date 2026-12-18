@@ -272,6 +272,35 @@ async function openVerifiedSocket(input: {
   return secure;
 }
 
+/**
+ * Node 24.24.0 fails any request whose socket already has readable bytes when
+ * `onSocketNT` runs, on the assumption that the bytes are leftovers from a
+ * previous response on a pooled keep-alive socket (nodejs/node#67606, #68134,
+ * #68144). The check also runs for a socket we dialled, verified and never
+ * pool, so a peer that answers before the request line is written — exactly
+ * the peer the headers deadline defends against — would be rejected as
+ * "socket hang up" before the deadline could classify the failure.
+ *
+ * This socket has one owner, this request, so there is no previous response to
+ * confuse. Shadow the probe on our own handle until `onSocketNT` has taken the
+ * socket. The request constructor queues `onSocketNT` on nextTick, so the
+ * restore callback queued by the caller runs right after it.
+ */
+function suspendPendingReadProbe(socket: Socket): () => void {
+  const handle = (socket as Socket & { _handle?: { hasPendingRead?: unknown } | null })._handle;
+  if (!handle || typeof handle.hasPendingRead !== "function") return () => {};
+  Object.defineProperty(handle, "hasPendingRead", {
+    value: () => false,
+    configurable: true,
+    writable: true,
+  });
+  return () => {
+    if (Object.prototype.hasOwnProperty.call(handle, "hasPendingRead")) {
+      delete handle.hasPendingRead;
+    }
+  };
+}
+
 async function sendRequest(input: {
   endpoint: URL;
   hostname: string;
@@ -306,19 +335,30 @@ async function sendRequest(input: {
 
   const requestFn = useTls ? httpsRequest : httpRequest;
   const message = await new Promise<IncomingMessage>((resolve, reject) => {
-    const req = requestFn({
-      method,
-      // `createConnection` returns the socket that was already verified, so no
-      // hostname reaches the socket layer and no second lookup can happen. It is
-      // only honoured while `agent` stays unset, so do not pass one.
-      createConnection: () => socket,
-      host: hostname,
-      port,
-      path: `${endpoint.pathname}${endpoint.search}`,
-      headers: Object.fromEntries(headers.entries()),
-      setHost: false,
-      ...(signal ? { signal } : {}),
-    }, resolve);
+    const restorePendingReadProbe = suspendPendingReadProbe(socket);
+    let req: ReturnType<typeof requestFn>;
+    try {
+      req = requestFn({
+        method,
+        // `createConnection` returns the socket that was already verified, so no
+        // hostname reaches the socket layer and no second lookup can happen. It is
+        // only honoured while `agent` stays unset, so do not pass one.
+        createConnection: () => socket,
+        host: hostname,
+        port,
+        path: `${endpoint.pathname}${endpoint.search}`,
+        headers: Object.fromEntries(headers.entries()),
+        setHost: false,
+        ...(signal ? { signal } : {}),
+      }, resolve);
+    } catch (error) {
+      restorePendingReadProbe();
+      reject(error);
+      return;
+    }
+    // The constructor queued `onSocketNT` on nextTick before this callback, so
+    // the probe is restored right after the request has taken the socket.
+    process.nextTick(restorePendingReadProbe);
     req.on("error", reject);
     // Headers deadline. `req.setTimeout` is socket-idle based, which a server
     // that dribbles bytes could reset forever, so hold a hard timer instead.
