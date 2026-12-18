@@ -452,6 +452,26 @@ async function promoteDeferredWake(
     return null;
   }
 
+  // A held monitor wake is only valid while its monitor is still the one that
+  // scheduled it. Once the monitor is cleared or rescheduled, promoting the
+  // wake starts a run for a check nobody wants, and that run's reply re-holds
+  // the next one (DAR-5125). Cancel it before claiming promotion.
+  if (workingCandidate.reason === "issue_monitor_due" || workingCandidate.wakeReason === "issue_monitor_due") {
+    const wakeNextCheckAt = workingCandidate.payload["nextCheckAt"];
+    const monitorNextCheckAt = currentIssue.monitorNextCheckAt;
+    const stale = !monitorNextCheckAt ||
+      (typeof wakeNextCheckAt === "string" && wakeNextCheckAt !== monitorNextCheckAt.toISOString());
+    if (stale) {
+      await ports.transaction.cancelDeferredWake({
+        companyId: run.companyId,
+        wakeId: workingCandidate.id, agentId: workingCandidate.agentId,
+        reason: "Deferred monitor wake no longer matches the task's monitor",
+        now: input.now,
+      });
+      return null;
+    }
+  }
+
   // Claim before reopening. A reopen write and its post-commit effect must
   // never survive a lost race on this compare-and-set.
   const claimedForPromotion = await ports.transaction.claimDeferredWakeForPromotion({
