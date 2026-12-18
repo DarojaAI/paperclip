@@ -33,6 +33,13 @@ const mockAccessService = vi.hoisted(() => ({
   decide: vi.fn(),
 }));
 
+const mockBoardFacingRequestGate = vi.hoisted(() =>
+  vi.fn(async (..._args: unknown[]) => ({ restricted: false, vettingAgentId: null as string | null })));
+vi.mock("../services/board-facing-request-gate.js", async (importActual) => ({
+  ...await importActual<typeof import("../services/board-facing-request-gate.js")>(),
+  boardFacingRequestGate: mockBoardFacingRequestGate,
+}));
+
 function registerModuleMocks() {
   vi.doMock("../services/authorization.js", async (importActual) => ({
     ...await importActual<typeof import("../services/authorization.js")>(),
@@ -368,6 +375,28 @@ describe("approval routes idempotent retries", () => {
         action: "approval.created",
       }),
     );
+  });
+
+  it("refuses approvals from an agent without canCreateBoardFacingRequests (DAR-5281)", async () => {
+    mockBoardFacingRequestGate.mockResolvedValueOnce({ restricted: true, vettingAgentId: "cto" });
+    const res = await request(await createAgentApp())
+      .post("/api/companies/company-1/approvals")
+      .send({ type: "request_board_approval", payload: { title: "Approve hosting spend" } });
+    expect(res.status).toBe(403);
+    expect(res.body.error).toContain("Open a blocker card");
+    expect(mockBoardFacingRequestGate).toHaveBeenCalledWith(expect.anything(), "company-1", "agent-1");
+    expect(mockApprovalService.create).not.toHaveBeenCalled();
+  });
+
+  it("does not consult the board-facing gate for a board user's approval", async () => {
+    mockApprovalService.create.mockResolvedValue({ id: "approval-b", companyId: "company-1", type: "request_board_approval",
+      requestedByAgentId: null, requestedByUserId: "user-1", status: "pending", payload: { title: "x" }, decisionNote: null,
+      decidedByUserId: null, decidedAt: null, createdAt: new Date(), updatedAt: new Date() });
+    const res = await request(await createApp())
+      .post("/api/companies/company-1/approvals")
+      .send({ type: "request_board_approval", payload: { title: "x" } });
+    expect([200, 201], JSON.stringify(res.body)).toContain(res.status);
+    expect(mockBoardFacingRequestGate).not.toHaveBeenCalled();
   });
 
   it("blocks status-only recovery runs from creating approvals", async () => {

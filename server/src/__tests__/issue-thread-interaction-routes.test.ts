@@ -160,6 +160,13 @@ vi.mock("../telemetry.js", () => ({
   getTelemetryClient: vi.fn(() => ({ track: vi.fn() })),
 }));
 
+const mockBoardFacingRequestGate = vi.hoisted(() =>
+  vi.fn(async (..._args: unknown[]) => ({ restricted: false, vettingAgentId: null as string | null })));
+vi.mock("../services/board-facing-request-gate.js", async (importActual) => ({
+  ...await importActual<typeof import("../services/board-facing-request-gate.js")>(),
+  boardFacingRequestGate: mockBoardFacingRequestGate,
+}));
+
 vi.mock("../services/task-watchdog-scope.js", () => ({
   TASK_WATCHDOG_ORIGIN_KIND: "task_watchdog",
   resolveTaskWatchdogMutationScope: mockResolveTaskWatchdogMutationScope,
@@ -2649,6 +2656,57 @@ describe("issue thread interaction routes", () => {
         userId: null,
       },
     );
+  });
+
+  describe("board-facing request gate (DAR-5281)", () => {
+    const VETTING_AGENT_ID = "22fa9c01-eee7-46e2-8730-63546ee3e0f8";
+    const path = "/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/interactions";
+    const agentActor = { type: "agent", agentId: CREATED_AGENT_ID, companyId: "company-1", runId: RUN_1 };
+    const confirmation = { kind: "request_confirmation", payload: { version: 1, prompt: "Ship it?" } };
+
+    it.each([
+      ["request_confirmation", confirmation],
+      ["ask_user_questions", { kind: "ask_user_questions", payload: { version: 1, questionSet: { schema: "paperclip.question_set.v1", questions: [
+        { id: "repo", prompt: "Repository URL?", required: true, answerMode: "text" }] } } }],
+    ])("readdresses a restricted agent's %s to its vetting agent", async (_kind, body) => {
+      mockBoardFacingRequestGate.mockResolvedValueOnce({ restricted: true, vettingAgentId: VETTING_AGENT_ID });
+      const res = await request(await createApp(agentActor)).post(path).send(body);
+      expect(res.status, res.text).toBe(201);
+      expect(mockBoardFacingRequestGate).toHaveBeenCalledWith(expect.anything(), "company-1", CREATED_AGENT_ID);
+      expect(mockInteractionService.create).toHaveBeenCalledWith(expect.anything(),
+        expect.objectContaining({ addresseeAgentId: VETTING_AGENT_ID }), expect.anything());
+    });
+
+    it("overrides an addressee the restricted agent chose itself", async () => {
+      mockBoardFacingRequestGate.mockResolvedValueOnce({ restricted: true, vettingAgentId: VETTING_AGENT_ID });
+      const res = await request(await createApp(agentActor)).post(path)
+        .send({ ...confirmation, addresseeAgentId: ASSIGNEE_AGENT_ID });
+      expect(res.status, res.text).toBe(201);
+      expect(mockInteractionService.create).toHaveBeenCalledWith(expect.anything(),
+        expect.objectContaining({ addresseeAgentId: VETTING_AGENT_ID }), expect.anything());
+    });
+
+    it("refuses a restricted agent with no vetting agent and creates nothing", async () => {
+      mockBoardFacingRequestGate.mockResolvedValueOnce({ restricted: true, vettingAgentId: null });
+      const res = await request(await createApp(agentActor)).post(path).send(confirmation);
+      expect(res.status).toBe(403);
+      expect(res.body.error).toContain("Open a blocker card");
+      expect(res.body.details).toMatchObject({ code: "board_facing_request_denied", permission: "canCreateBoardFacingRequests" });
+      expect(mockInteractionService.create).not.toHaveBeenCalled();
+    });
+
+    it("leaves an unrestricted agent's card unaddressed", async () => {
+      const res = await request(await createApp(agentActor)).post(path).send(confirmation);
+      expect(res.status, res.text).toBe(201);
+      const input = mockInteractionService.create.mock.calls[0]![1] as Record<string, unknown>;
+      expect(input.addresseeAgentId ?? null).toBeNull();
+    });
+
+    it("does not consult the gate for a board user", async () => {
+      const res = await request(await createApp()).post(path).send(confirmation);
+      expect(res.status, res.text).toBe(201);
+      expect(mockBoardFacingRequestGate).not.toHaveBeenCalled();
+    });
   });
 
   it("allows a different in-scope agent run to respond when policy permits", async () => {

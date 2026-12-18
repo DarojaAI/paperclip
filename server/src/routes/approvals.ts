@@ -1,4 +1,5 @@
 import { Router, type Request } from "express";
+import { boardFacingApprovalDenied, boardFacingRequestGate } from "../services/board-facing-request-gate.js";
 import { eq } from "drizzle-orm";
 import { heartbeatRuns, type Db } from "@paperclipai/db";
 import {
@@ -399,6 +400,10 @@ export function approvalRoutes(
     assertCompanyAccess(req, companyId);
     if (!(await assertApprovalAccessAllowed(req, res, companyId))) return;
     if (!(await assertApprovalMutationAllowedByRunContext(req, res, companyId))) return;
+    if (req.actor.type === "agent" && req.actor.agentId
+      && (await boardFacingRequestGate(db, companyId, req.actor.agentId)).restricted) {
+      boardFacingApprovalDenied();
+    }
     const rawIssueIds = req.body.issueIds;
     const issueIds = Array.isArray(rawIssueIds)
       ? rawIssueIds.filter((value: unknown): value is string => typeof value === "string")
