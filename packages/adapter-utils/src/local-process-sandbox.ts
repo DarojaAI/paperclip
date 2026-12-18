@@ -474,6 +474,13 @@ export async function buildLocalProcessSandboxSpawnTarget(input: {
     }
   }
 
+  if (filesystemScope === "workspace") {
+    // The tmpfs root is owned by the runner user, so writes to / or /etc would
+    // otherwise succeed inside the mount namespace. Remount it read-only after
+    // all named writable mounts (workspace, HERMES_HOME/CLAUDE_HOME, /tmp) are
+    // in place.
+    args.push("--remount-ro", "/");
+  }
   if (networkScope) {
     args.push("--unshare-net");
     for (const key of PROXY_ENV_KEYS) env[key] = undefined;

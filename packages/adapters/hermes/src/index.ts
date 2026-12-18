@@ -114,6 +114,20 @@ tools, persistent memory, session persistence, skills, and MCP support.
 | env | object | {} | Extra environment variables |
 | promptTemplate | string | (default) | Custom prompt template with {{variable}} placeholders |
 
+## Local Process Confinement (Bubblewrap, Linux)
+
+Off by default. Set \`filesystemScope\` and/or \`networkScope\` to run the Hermes CLI under Paperclip's shared Bubblewrap sandbox (\`packages/adapter-utils/src/local-process-sandbox.ts\`). If the sandbox cannot start (for example bwrap is missing), the run fails and never falls back to an unconfined process.
+
+| Field | Type | Description |
+|-------|------|-------------|
+| filesystemScope | string | Set to \`"workspace"\` to confine filesystem access with Bubblewrap. The workspace is writable; \`HERMES_HOME\` (default \`~/.hermes\`: config, skills, sessions, memory, tools) is writable; the resolved Hermes executable directory, tool/package root, Python interpreter prefix, the configured \`instructionsFilePath\` directory, Paperclip skill sources and each \`filesystemExtraPaths\` entry are read-only; other host paths are hidden. |
+| filesystemExtraPaths | array | Additional absolute host paths exposed inside the sandbox. String entries are read-only; object entries use \`{ path, access: "ro" \\| "rw" }\`. For the agent-gh minter route, list only the agent's own \`/var/lib/agent-gh/creds/<agent-id>\` (read-only). |
+| filesystemSandboxCommand | string | Bubblewrap executable name or absolute path; defaults to \`"bwrap"\`. Linux only. |
+| networkScope | string | \`"deny"\` blocks all network egress; \`"allowlist"\` permits only \`networkAllowlist\` targets and the Paperclip API trusted URL through Paperclip's HTTP(S) proxy. Off by default. |
+| networkAllowlist | string[] | Exact hostnames, hostname:port entries, or origin URLs. Name every host the run needs, including the model API host actually used by the provider (for example \`inference-api.nousresearch.com\` for \`nous\` or the OpenRouter API host). Wildcards are rejected. |
+
+\`networkScope="allowlist"\` injects \`HTTP_PROXY\`/\`HTTPS_PROXY\` for the CLI while its private network namespace blocks direct sockets, so every required provider/API hostname must be listed explicitly and \`PAPERCLIP_API_URL\` is allowed as a trusted URL.
+
 Managed \`instructionsFilePath\` bundles and standard Paperclip API guidance use
 Hermes's native \`HERMES_EPHEMERAL_SYSTEM_PROMPT\` overlay on every run, including
 resume and reset. They are applied at request time and are not appended to user
