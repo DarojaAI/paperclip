@@ -516,9 +516,47 @@ function cleanResponse(raw: string): string {
 // Output parsing
 // ---------------------------------------------------------------------------
 
+const ANSI_SGR_REGEX = /\x1b\[[0-9;]*m/g;
+
+/**
+ * Remove classic reasoning boxes from Hermes stdout.
+ *
+ * Older Hermes CLI versions (v0.19 `-Q`) left the reasoning display callback
+ * active, so stdout carried a dim box before the final answer:
+ *
+ *   ┌─ Reasoning ──────────────────┐
+ *   <thinking lines>
+ *   └──────────────────────────────┘
+ *   <final answer>
+ *
+ * Box borders may carry ANSI color codes. An unclosed box is dropped through
+ * the end of output (there is no answer to preserve after it).
+ */
+function stripReasoningBoxes(raw: string): string {
+  const lines = raw.split("\n");
+  const kept: string[] = [];
+  let inReasoningBox = false;
+  for (const line of lines) {
+    const plain = line.replace(ANSI_SGR_REGEX, "").trim();
+    if (!inReasoningBox) {
+      const isReasoningTop =
+        /^[┌╭]─\s*(?:Reasoning|Thinking)\b/i.test(plain) && /[┐╮]$/.test(plain);
+      if (isReasoningTop) {
+        inReasoningBox = true;
+        continue;
+      }
+      kept.push(line);
+    } else if (/^[└╰]─+[┘╯]$/.test(plain)) {
+      inReasoningBox = false;
+    }
+  }
+  return kept.join("\n");
+}
+
 function parseHermesOutput(stdout: string, stderr: string): ParsedOutput {
   const combined = stdout + "\n" + stderr;
   const result: ParsedOutput = {};
+  const rawStdout = stripReasoningBoxes(stdout);
 
   // In quiet mode, Hermes outputs:
   //   <response text>
@@ -528,19 +566,22 @@ function parseHermesOutput(stdout: string, stderr: string): ParsedOutput {
   if (sessionMatch?.[1]) {
     result.sessionId = sessionMatch?.[1] ?? null;
     // The response is everything before the session_id line
-    const sessionLineIdx = stdout.lastIndexOf("\nsession_id:");
-    if (sessionLineIdx > 0) {
-      result.response = cleanResponse(stdout.slice(0, sessionLineIdx));
+    const sessionLineIdx = rawStdout.lastIndexOf("\nsession_id:");
+    const responseEnd = sessionLineIdx > 0 ? sessionLineIdx : undefined;
+    const responseSource = responseEnd === undefined ? rawStdout : rawStdout.slice(0, responseEnd);
+    const cleaned = cleanResponse(responseSource);
+    if (cleaned.length > 0) {
+      result.response = cleaned;
     }
   } else {
-    // Legacy format (non-quiet mode)
+    // Legacy format (non-quiet mode): session_id may arrive on stderr while the
+    // response is on stdout, and the response may still contain a reasoning box.
     const legacyMatch = combined.match(SESSION_ID_REGEX_LEGACY);
     if (legacyMatch?.[1]) {
       result.sessionId = legacyMatch?.[1] ?? null;
     }
-    // In non-quiet mode, extract clean response from stdout by
-    // filtering out tool lines, system messages, and noise
-    const cleaned = cleanResponse(stdout);
+    // Filter out tool lines, system messages, and noise
+    const cleaned = cleanResponse(rawStdout);
     if (cleaned.length > 0) {
       result.response = cleaned;
     }
@@ -905,9 +946,11 @@ export async function execute(
     executionResult.costUsd = parsed.costUsd;
   }
 
-  // Summary from agent response
+  // Summary from agent response. Keep the full final answer: Paperclip may
+  // publish this summary as the run reply comment, and a hard 2000-character
+  // cut can land in the middle of a sentence.
   if (parsed.response) {
-    executionResult.summary = parsed.response.slice(0, 2000);
+    executionResult.summary = parsed.response;
   }
 
   // Set resultJson so Paperclip can persist run metadata (used for UI display + auto-comments)
