@@ -91,6 +91,11 @@ console.log("Fixture completed\\nsession_id: " + (resumeId ? resumeId : ${JSON.s
     return index >= 0 ? args.slice(index, index + 2) : [];
   }
 
+  function flagValue(args: string[], flag: string): string | undefined {
+    const index = args.indexOf(flag);
+    return index >= 0 ? args[index + 1] : undefined;
+  }
+
   it("records the launch policy next to the session id on a fresh session", async () => {
     const result = await execute(context());
 
@@ -126,7 +131,7 @@ console.log("Fixture completed\\nsession_id: " + (resumeId ? resumeId : ${JSON.s
 
     const [, fresh] = await invocations();
     expect(fresh.args).not.toContain("--resume");
-    expect(fresh.args).toContain("-m", "other-model");
+    expect(flagValue(fresh.args, "-m")).toBe("other-model");
     expect(second.sessionParams).toEqual({
       sessionId: FRESH_SESSION_ID,
       launchPolicy: {
@@ -149,7 +154,7 @@ console.log("Fixture completed\\nsession_id: " + (resumeId ? resumeId : ${JSON.s
 
     const [, fresh, resumedAgain] = await invocations();
     expect(fresh.args).not.toContain("--resume");
-    expect(fresh.args).toContain("--provider", "nous");
+    expect(flagValue(fresh.args, "--provider")).toBe("nous");
     expect(second.sessionParams?.launchPolicy).toMatchObject({ provider: "nous" });
     expect(resumeArgs(resumedAgain.args)).toEqual(["--resume", FRESH_SESSION_ID]);
     expect(third.sessionParams?.launchPolicy).toMatchObject({ provider: "nous" });
@@ -165,12 +170,12 @@ console.log("Fixture completed\\nsession_id: " + (resumeId ? resumeId : ${JSON.s
     );
 
     const [initial, toolsetsChanged, turnsChanged] = await invocations();
-    expect(initial.args).toContain("-t", "file,web");
+    expect(flagValue(initial.args, "-t")).toBe("file,web");
     expect(toolsetsChanged.args).not.toContain("--resume");
-    expect(toolsetsChanged.args).toContain("-t", "file");
+    expect(flagValue(toolsetsChanged.args, "-t")).toBe("file");
     expect(second.sessionParams?.launchPolicy).toMatchObject({ toolsets: "file", maxTurns: 8 });
     expect(turnsChanged.args).not.toContain("--resume");
-    expect(turnsChanged.args).toContain("--max-turns", "4");
+    expect(flagValue(turnsChanged.args, "--max-turns")).toBe("4");
     expect(third.sessionParams?.launchPolicy).toMatchObject({ toolsets: "file", maxTurns: 4 });
   });
 
