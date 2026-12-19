@@ -53,6 +53,20 @@ PRs that follow this path are **much** more likely to be accepted, even when the
 
 Every pull request **must** follow the PR template at [`.github/PULL_REQUEST_TEMPLATE.md`](.github/PULL_REQUEST_TEMPLATE.md). If you create a PR via the GitHub API or other tooling that bypasses the template, copy its contents into your PR description manually. The template includes required sections: Thinking Path, What Changed, Verification, Risks, Model Used, and a Checklist.
 
+### DarojaAI fork: release port link
+
+This fork PR is the source half. The `DarojaAI/paperclip-release` PR is the shipping half: a `cherry-pick -x` of the fork commit, a `PATCHES.md` row, and the `+daroja.N` stamp bump.
+
+If a PR changes shipped code (`server/`, `packages/`, `cli/`, `ui/`, `skills/`, `patches/`, `scripts/`, or root build files such as `package.json`), the PR body must link the release port PR: `https://github.com/DarojaAI/paperclip-release/pull/<n>`.
+
+If the change does not ship (docs, CI, tooling only), write `not shipped: <reason>` in the PR body.
+
+Keep the fork issue open until the fork PR body has the port PR link or the card says `not shipped: <reason>`.
+
+The `paperclip-ops` sweep `scripts/remote/paperclip-fork-port-gate.sh` runs every 5 minutes. It fails when a PR touches a shipped path and the body has no release PR link and no `not shipped: <reason>` line.
+
+Full release-side rule: `DarojaAI/paperclip-release` `CONTRIBUTING.md`, section "Fork release-port rule".
+
 ### Link Issues or Describe Them In-PR
 
 We do not gate PRs on a pre-existing issue. Two acceptable paths:
