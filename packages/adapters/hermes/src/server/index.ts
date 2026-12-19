@@ -14,6 +14,8 @@ export {
 
 import type { AdapterSessionCodec } from "@paperclipai/adapter-utils";
 
+import { readHermesSessionLaunchPolicy } from "./launch-policy.js";
+
 function readNonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
 }
@@ -22,7 +24,8 @@ function readNonEmptyString(value: unknown): string | null {
  * Session codec for structured validation and migration of session parameters.
  *
  * Hermes Agent uses a single `sessionId` for cross-heartbeat session continuity
- * via the `--resume` CLI flag. The codec validates and normalizes this field.
+ * via the `--resume` CLI flag, plus the `launchPolicy` the session was created
+ * with so a policy change starts a fresh session instead of a refused resume.
  */
 export const sessionCodec: AdapterSessionCodec = {
   deserialize(raw: unknown) {
@@ -32,7 +35,8 @@ export const sessionCodec: AdapterSessionCodec = {
       readNonEmptyString(record.sessionId) ??
       readNonEmptyString(record.session_id);
     if (!sessionId) return null;
-    return { sessionId };
+    const launchPolicy = readHermesSessionLaunchPolicy(record.launchPolicy);
+    return { sessionId, ...(launchPolicy ? { launchPolicy } : {}) };
   },
   serialize(params: Record<string, unknown> | null) {
     if (!params) return null;
@@ -40,7 +44,8 @@ export const sessionCodec: AdapterSessionCodec = {
       readNonEmptyString(params.sessionId) ??
       readNonEmptyString(params.session_id);
     if (!sessionId) return null;
-    return { sessionId };
+    const launchPolicy = readHermesSessionLaunchPolicy(params.launchPolicy);
+    return { sessionId, ...(launchPolicy ? { launchPolicy } : {}) };
   },
   getDisplayId(params: Record<string, unknown> | null) {
     if (!params) return null;

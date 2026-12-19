@@ -65,6 +65,12 @@ import {
   resolveProvider,
 } from "./detect-model.js";
 import { reconcileHermesPaperclipSkills, resolveHermesHome } from "./skills.js";
+import {
+  buildHermesSessionLaunchPolicy,
+  hermesSessionLaunchPolicyDiff,
+  hermesSessionLaunchPoliciesMatch,
+  readHermesSessionLaunchPolicy,
+} from "./launch-policy.js";
 
 const __moduleDir = path.dirname(fileURLToPath(import.meta.url));
 
@@ -482,6 +488,24 @@ interface ParsedOutput {
   errorMessage?: string;
 }
 
+/**
+ * Hermes gateway_chat refuses a resume whose creation flags differ from the
+ * session's frozen launch_request (exit code 2) with this message prefix.
+ * Only legacy sessions without a stored launch policy are retried on it.
+ */
+const HERMES_RESUME_POLICY_REFUSAL =
+  "Resume retains gateway session policy; creation overrides are unsupported on resume.";
+
+function isHermesResumePolicyRefusal(result: {
+  exitCode: number | null;
+  timedOut: boolean;
+  stdout?: string | null;
+  stderr?: string | null;
+}): boolean {
+  if (result.timedOut || result.exitCode !== 2) return false;
+  return `${result.stderr ?? ""}\n${result.stdout ?? ""}`.includes(HERMES_RESUME_POLICY_REFUSAL);
+}
+
 // ---------------------------------------------------------------------------
 // Response cleaning
 // ---------------------------------------------------------------------------
@@ -639,9 +663,9 @@ export async function execute(
   const persistSession = cfgBoolean(config.persistSession) !== false;
   const worktreeMode = cfgBoolean(config.worktreeMode) === true;
   const checkpoints = cfgBoolean(config.checkpoints) === true;
-  const prevSessionId = cfgString(
-    (ctx.runtime?.sessionParams as Record<string, unknown> | null)?.sessionId,
-  );
+  const prevSessionParams = (ctx.runtime?.sessionParams as Record<string, unknown> | null) ?? null;
+  const prevSessionId = cfgString(prevSessionParams?.sessionId);
+  const prevLaunchPolicy = readHermesSessionLaunchPolicy(prevSessionParams?.launchPolicy);
 
   // The server adds this runtime inventory at the run boundary. Requiring the
   // marker avoids touching a developer's real Hermes home in direct unit or
@@ -738,51 +762,77 @@ export async function execute(
     }
   }
 
-  const sessionId = persistSession ? prevSessionId : undefined;
-  const prompt = buildPrompt(ctx, promptConfig, { resumedSession: Boolean(sessionId) });
+  const launchPolicy = buildHermesSessionLaunchPolicy({
+    model,
+    provider: resolvedProvider,
+    toolsets,
+    maxTurns,
+    checkpoints,
+    source: "tool",
+    yolo: true,
+  });
+
+  // Hermes freezes the launch flags of a session and refuses --resume when the
+  // command line asks for a different model, provider, toolsets, max-turns or
+  // checkpoints. Resume only while the stored policy matches the flags we
+  // would pass now; otherwise start a fresh session and record the new policy.
+  const resumeRequested = Boolean(persistSession && prevSessionId);
+  const storedPolicyChanged = Boolean(
+    prevLaunchPolicy && !hermesSessionLaunchPoliciesMatch(prevLaunchPolicy, launchPolicy),
+  );
+  // Legacy sessions stored only a sessionId: there is no recorded policy to
+  // compare. Try the resume once; if Hermes refuses it as a policy mismatch,
+  // start one fresh session so the agent is not stranded, and record the policy.
+  const legacyResume = Boolean(resumeRequested && !prevLaunchPolicy);
+  let sessionId = persistSession && prevSessionId && !storedPolicyChanged ? prevSessionId : undefined;
+  let prompt = buildPrompt(ctx, promptConfig, { resumedSession: Boolean(sessionId) });
 
   // ── Build command args ─────────────────────────────────────────────────
   // Use -Q (quiet) to get clean output: just response + session_id line
   const useQuiet = cfgBoolean(config.quiet) === true; // default false
-  const args: string[] = ["chat", "-q", prompt];
-  if (useQuiet) args.push("-Q");
+  const buildArgs = (promptText: string, resumeId: string | undefined): string[] => {
+    const built: string[] = ["chat", "-q", promptText];
+    if (useQuiet) built.push("-Q");
 
-  if (model) {
-    args.push("-m", model);
-  }
+    if (model) {
+      built.push("-m", model);
+    }
 
-  // Always pass --provider when we have a resolved one (not "auto").
-  // "auto" means Hermes will decide on its own — no need to pass it.
-  if (resolvedProvider !== "auto") {
-    args.push("--provider", resolvedProvider);
-  }
+    // Always pass --provider when we have a resolved one (not "auto").
+    // "auto" means Hermes will decide on its own — no need to pass it.
+    if (resolvedProvider !== "auto") {
+      built.push("--provider", resolvedProvider);
+    }
 
-  if (toolsets) {
-    args.push("-t", toolsets);
-  }
+    if (toolsets) {
+      built.push("-t", toolsets);
+    }
 
-  if (maxTurns && maxTurns > 0) {
-    args.push("--max-turns", String(maxTurns));
-  }
+    if (maxTurns && maxTurns > 0) {
+      built.push("--max-turns", String(maxTurns));
+    }
 
-  if (worktreeMode) args.push("-w");
-  if (checkpoints) args.push("--checkpoints");
-  if (cfgBoolean(config.verbose) === true) args.push("-v");
+    if (worktreeMode) built.push("-w");
+    if (checkpoints) built.push("--checkpoints");
+    if (cfgBoolean(config.verbose) === true) built.push("-v");
 
-  // Tag sessions as "tool" source so they don't clutter the user's session history.
-  // Requires hermes-agent >= PR #3255 (feat/session-source-tag).
-  args.push("--source", "tool");
+    // Tag sessions as "tool" source so they don't clutter the user's session history.
+    // Requires hermes-agent >= PR #3255 (feat/session-source-tag).
+    built.push("--source", "tool");
 
-  // Bypass Hermes dangerous-command approval prompts.
-  // Paperclip agents run as non-interactive subprocesses with no TTY,
-  // so approval prompts would always timeout and deny legitimate commands
-  // (curl, python3 -c, etc.). Agents operate in a sandbox — the approval
-  // system is designed for human-attended interactive sessions.
-  args.push("--yolo");
+    // Bypass Hermes dangerous-command approval prompts.
+    // Paperclip agents run as non-interactive subprocesses with no TTY,
+    // so approval prompts would always timeout and deny legitimate commands
+    // (curl, python3 -c, etc.). Agents operate in a sandbox — the approval
+    // system is designed for human-attended interactive sessions.
+    built.push("--yolo");
 
-  // Failed resumes remain failures. Do not infer a safe restart from CLI text.
-  if (sessionId) args.push("--resume", sessionId);
-  if (extraArgs?.length) args.push(...extraArgs);
+    // Failed resumes remain failures. Do not infer a safe restart from CLI text.
+    if (resumeId) built.push("--resume", resumeId);
+    if (extraArgs?.length) built.push(...extraArgs);
+    return built;
+  };
+  let args = buildArgs(prompt, sessionId);
 
   // ── Build environment ──────────────────────────────────────────────────
   const userEnv = config.env as Record<string, string> | undefined;
@@ -840,6 +890,15 @@ export async function execute(
     "stdout",
     `[hermes] Starting Hermes Agent (model=${model}, provider=${resolvedProvider} [${resolvedFrom}], timeout=${timeoutSec}s${maxTurns ? `, max_turns=${maxTurns}` : ""})\n`,
   );
+  if (storedPolicyChanged && prevLaunchPolicy && prevSessionId) {
+    const changes = hermesSessionLaunchPolicyDiff(prevLaunchPolicy, launchPolicy)
+      .map((key) => `${key}: ${String(prevLaunchPolicy[key] ?? "none")} -> ${String(launchPolicy[key] ?? "none")}`)
+      .join(", ");
+    await ctx.onLog(
+      "stdout",
+      `[hermes] Session launch policy changed (${changes}); starting a fresh session instead of resuming ${prevSessionId}\n`,
+    );
+  }
   if (sessionId) {
     await ctx.onLog(
       "stdout",
@@ -887,16 +946,17 @@ export async function execute(
   }
 
   let result: Awaited<ReturnType<typeof runChildProcess>>;
+  const runAttempt = (attemptArgs: string[]) => runChildProcess(ctx.runId, hermesCmd, attemptArgs, {
+    cwd,
+    env,
+    timeoutSec,
+    graceSec,
+    onLog: wrappedOnLog,
+    onSpawn: ctx.onSpawn,
+    localProcessSandbox,
+  });
   try {
-    result = await runChildProcess(ctx.runId, hermesCmd, args, {
-      cwd,
-      env,
-      timeoutSec,
-      graceSec,
-      onLog: wrappedOnLog,
-      onSpawn: ctx.onSpawn,
-      localProcessSandbox,
-    });
+    result = await runAttempt(args);
   } catch (err) {
     // Fail closed: a sandbox that cannot start must never fall back to an
     // unconfined Hermes process.
@@ -910,6 +970,30 @@ export async function execute(
       model,
       errorMessage: reason,
     };
+  }
+
+  if (legacyResume && prevSessionId && isHermesResumePolicyRefusal(result)) {
+    await ctx.onLog(
+      "stdout",
+      `[hermes] Hermes refused the resume of legacy session ${prevSessionId} (no stored launch policy). Starting one fresh session and recording the new policy.\n`,
+    );
+    sessionId = undefined;
+    prompt = buildPrompt(ctx, promptConfig, { resumedSession: false });
+    args = buildArgs(prompt, undefined);
+    try {
+      result = await runAttempt(args);
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      await ctx.onLog("stderr", `[hermes] Confined start failed: ${reason}\n`);
+      return {
+        exitCode: 1,
+        signal: null,
+        timedOut: false,
+        provider: resolvedProvider,
+        model,
+        errorMessage: reason,
+      };
+    }
   }
 
   // ── Parse output ───────────────────────────────────────────────────────
@@ -961,9 +1045,9 @@ export async function execute(
     cost_usd: parsed.costUsd ?? null,
   };
 
-  // Store session ID for next run
+  // Store session ID and its launch policy for next run
   if (persistSession && parsed.sessionId) {
-    executionResult.sessionParams = { sessionId: parsed.sessionId };
+    executionResult.sessionParams = { sessionId: parsed.sessionId, launchPolicy };
     executionResult.sessionDisplayId = parsed.sessionId.slice(0, 16);
   }
 

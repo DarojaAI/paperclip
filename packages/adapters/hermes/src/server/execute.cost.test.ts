@@ -65,7 +65,15 @@ console.log("Fixture completed\\nsession_id: ${SESSION_ID}");
 
   it("still reports the session, so the next heartbeat can resume it", async () => {
     const result = await execute(context("the round it spent."));
-    expect(result.sessionParams).toEqual({ sessionId: SESSION_ID });
+    expect(result.sessionParams).toEqual({
+      sessionId: SESSION_ID,
+      launchPolicy: {
+        model: "fixture-model",
+        provider: "openrouter",
+        source: "tool",
+        yolo: true,
+      },
+    });
     expect(result.sessionDisplayId).toBe(SESSION_ID.slice(0, 16));
   });
 });

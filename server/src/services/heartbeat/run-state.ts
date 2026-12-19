@@ -1084,7 +1084,11 @@ export function resolveNextSessionState(input: {
 
   const serialized = normalizeResumeParamsForAdapter(
     adapterType,
-    codec.serialize({ sessionId: explicitCanonicalSessionId }),
+    codec.serialize(
+      hasExplicitParams
+        ? { ...(normalizeSessionParams(explicitParams) ?? {}), sessionId: explicitCanonicalSessionId }
+        : { sessionId: explicitCanonicalSessionId },
+    ),
   );
   const displayId = truncateDisplayId(
     readNonEmptyString(serialized?.sessionId) ??
