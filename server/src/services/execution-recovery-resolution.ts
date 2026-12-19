@@ -893,6 +893,15 @@ export async function settleUnrecoverableExecutions(
             !coordinator.failureDetail?.replacementDenied)
         )
           return;
+        // A newer run of the same agent that is queued or running owns the task
+        // now (a checkout may leave both lock fields null). Settling the old
+        // run's hold must not block the task or clear locks under that run.
+        const [liveOther] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+          eq(heartbeatRuns.companyId, task.companyId), sql`${heartbeatRuns.id}::text <> ${run.id}`,
+          inArray(heartbeatRuns.status, ["queued", "running"]),
+          or(eq(heartbeatRuns.nativeIssueId, task.id), eq(heartbeatRuns.issueId, task.id),
+            sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${task.id}::text`))).limit(1);
+        if (liveOther) return;
         const current =
           !isSupersededConversationRun(task, run) &&
           action.returnOwnerAgentId !== null &&
