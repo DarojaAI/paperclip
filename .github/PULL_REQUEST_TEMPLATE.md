@@ -49,6 +49,25 @@
 
 -
 
+## Release port
+
+<!--
+  DarojaAI fork only. The fork PR is the source half. The DarojaAI/paperclip-release
+  PR (cherry-pick -x, PATCHES.md row, stamp bump) is the shipping half.
+
+  If this PR changes shipped code (server/, packages/, cli/, ui/, skills/, patches/,
+  scripts/, or root build files such as package.json), put the port PR link here:
+  https://github.com/DarojaAI/paperclip-release/pull/<n>
+
+  If the change does not ship (docs, CI, tooling only), write:
+  not shipped: <reason>
+
+  The paperclip-ops sweep scripts/remote/paperclip-fork-port-gate.sh checks this.
+  Full rule: DarojaAI/paperclip-release CONTRIBUTING.md, "Fork release-port rule".
+-->
+
+Release port: no
+
 ## What Changed
 
 <!-- Bullet list of concrete changes. One bullet per logical unit. -->
