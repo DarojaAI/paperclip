@@ -39,3 +39,30 @@ body:
     attributes:
       label: Paperclip task link
       placeholder: "/DAR/issues/DAR-..."
+  - type: input
+    id: source_branch
+    attributes:
+      label: Source branch
+      description: Fork master PR or branch the change is written on
+      placeholder: "https://github.com/DarojaAI/paperclip/pull/... or agent/<name>/..."
+    validations:
+      required: true
+  - type: dropdown
+    id: release_port
+    attributes:
+      label: Release port
+      description: "If yes, name the target daroja/** branch and the base tag in the body"
+      options:
+        - "yes"
+        - "no"
+    validations:
+      required: true
+  - type: dropdown
+    id: external
+    attributes:
+      label: "External (upstream / outside users)"
+      description: A change leaves the fork only through the recorded approval gate
+      options:
+        - "no"
+    validations:
+      required: true
