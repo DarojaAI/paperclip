@@ -196,13 +196,17 @@ export async function completeAgentConfiguration(txDb: Db, existing: AgentConfig
 
   const priorRuntime = isPlainRecord(existing.runtimeConfig) ? existing.runtimeConfig : {};
   const nextRuntime = isPlainRecord(updated.runtimeConfig) ? updated.runtimeConfig : {};
-  if (!isDeepStrictEqual(priorRuntime.aiConnection, nextRuntime.aiConnection)) {
-    // A usage limit belongs to the account it was reported on. Work held for
-    // it rechecks now, against the account the agent uses from here on.
+  const connectionChanged = !isDeepStrictEqual(priorRuntime.aiConnection, nextRuntime.aiConnection);
+  // A limit reported on the old provider or model says nothing about the new route.
+  const routeChanged = updated.adapterType !== existing.adapterType
+    || ["provider", "acpxAgent", "model"].some((key) => priorAdapterConfig[key] !== afterConfig[key]);
+  if (connectionChanged || routeChanged) {
+    // A usage limit belongs to the account and route it was reported on. Work
+    // held for it rechecks now, against the account and route the agent uses from here on.
     const actorAgentId = options?.recordRevision?.createdByAgentId;
     const actorUserId = options?.recordRevision?.createdByUserId;
     await releaseProviderLimitWaits(txDb, {
-      companyId: existing.companyId, agentId: id, reason: "ai_connection_changed", publications,
+      companyId: existing.companyId, agentId: id, reason: connectionChanged ? "ai_connection_changed" : "provider_route_changed", publications,
       actor: actorAgentId ? { actorType: "agent", actorId: actorAgentId } : actorUserId ? { actorType: "user", actorId: actorUserId } : undefined,
     });
   }

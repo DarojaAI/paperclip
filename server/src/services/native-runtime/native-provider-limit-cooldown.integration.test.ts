@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, companies, createDb, heartbeatRuns } from "@paperclipai/db";
+import { agentConfigRevisions, agents, companies, createDb, heartbeatRuns } from "@paperclipai/db";
 import { eq } from "drizzle-orm";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { agentProviderLimitCooldown, planNativeStartupRetry } from "./native-startup-retry.js";
@@ -116,5 +116,38 @@ describe("native provider limit cooldown", () => {
     const cooldown = await agentProviderLimitCooldown(db, { companyId, agentId, credential: HOST, now });
     expect(cooldown).toMatchObject({ resetReported: true });
     expect(cooldown!.resetAt.getTime()).toBe(now.getTime() + DAY_MS);
+  });
+
+  /** Records a saved agent configuration change, as the agent update route does. */
+  async function recordRevision(agentId: string, before: Record<string, unknown>, after: Record<string, unknown>) {
+    await db.insert(agentConfigRevisions).values({
+      companyId, agentId, source: "patch", changedKeys: ["adapterConfig"],
+      beforeConfig: { adapterType: "hermes_local", adapterConfig: before },
+      afterConfig: { adapterType: "hermes_local", adapterConfig: after },
+      createdAt: new Date(),
+    });
+  }
+
+  it("does not hold an agent on a limit reported before its provider or model changed", async () => {
+    const agentId = await limitedAgent(new Date(Date.now() + 20 * HOUR_MS));
+    await recordRevision(agentId, { provider: "nous", model: "upstage/solar-mini-4-5:free" }, { provider: "opencode-go", model: "deepseek-v4.1-flash" });
+    expect(await agentProviderLimitCooldown(db, { companyId, agentId, credential: HOST, now: new Date() })).toBeNull();
+  });
+
+  it("keeps holding an agent when only unrelated configuration changed", async () => {
+    const agentId = await limitedAgent(new Date(Date.now() + 20 * HOUR_MS));
+    await recordRevision(agentId, { provider: "nous", model: "m", timeoutSec: 60 }, { provider: "nous", model: "m", timeoutSec: 120 });
+    expect(await agentProviderLimitCooldown(db, { companyId, agentId, credential: HOST, now: new Date() }))
+      .toMatchObject({ resetReported: true });
+  });
+
+  it("holds an agent again on a limit reported by the new provider", async () => {
+    const agentId = await limitedAgent(new Date(Date.now() + 20 * HOUR_MS));
+    await recordRevision(agentId, { provider: "nous", model: "a" }, { provider: "opencode-go", model: "b" });
+    const [prior] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId));
+    const later = new Date(Date.now() + 1000);
+    await db.insert(heartbeatRuns).values({ ...prior, id: randomUUID(), startedAt: later, finishedAt: new Date(later.getTime() + 500) });
+    expect(await agentProviderLimitCooldown(db, { companyId, agentId, credential: HOST, now: new Date(Date.now() + 2000) }))
+      .toMatchObject({ resetReported: true });
   });
 });

@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { and, desc, eq, gte, inArray, ne, or, sql } from "drizzle-orm";
-import { connectionGrants, heartbeatRuns, type Db } from "@paperclipai/db";
+import { agentConfigRevisions, connectionGrants, heartbeatRuns, type Db } from "@paperclipai/db";
 import { readProviderFailure, type ProviderFailure } from "@paperclipai/shared";
 import { logger } from "../../middleware/logger.js";
 import { infrastructureRetryDelayMs, PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS } from "../system-recovery-state.js";
@@ -113,6 +113,28 @@ function credentialEvidenceFilter(credential: ProviderLimitCredential) {
 }
 
 /**
+ * When the agent's provider route (adapter type, provider, model or ACP agent)
+ * last changed, from its saved configuration revisions; null when it never did.
+ * A limit reported on the old route says nothing about the new one, so evidence
+ * from runs that started before this moment never holds the agent.
+ */
+export async function agentProviderRouteChangedAt(db: Db, input: { companyId: string; agentId: string }): Promise<Date | null> {
+  const side = (column: typeof agentConfigRevisions.beforeConfig, key: string) =>
+    sql`${column} #>> ${`{adapterConfig,${key}}`}`;
+  const differs = ["provider", "model", "acpxAgent"].map(key =>
+    sql`${side(agentConfigRevisions.beforeConfig, key)} is distinct from ${side(agentConfigRevisions.afterConfig, key)}`);
+  const [row] = await db.select({ createdAt: agentConfigRevisions.createdAt }).from(agentConfigRevisions).where(and(
+    eq(agentConfigRevisions.companyId, input.companyId),
+    eq(agentConfigRevisions.agentId, input.agentId),
+    or(
+      sql`${agentConfigRevisions.beforeConfig} ->> 'adapterType' is distinct from ${agentConfigRevisions.afterConfig} ->> 'adapterType'`,
+      ...differs,
+    ),
+  )).orderBy(desc(agentConfigRevisions.createdAt)).limit(1);
+  return row?.createdAt ?? null;
+}
+
+/**
  * Whether any recent run of the agent recorded a provider limit, on any
  * account. Without one no account can be held, so callers skip resolving the
  * account the next run would use. Never decides that a limit applies.
@@ -166,6 +188,8 @@ export async function agentProviderLimitCooldown(db: Db, input: {
   if (isProviderQuotaActionRequired({ resultJson: { providerFailure: input.failure } }, input.now)) return null;
   const now = input.now.getTime();
   let latest = limitEvidence(input.failure ?? null, input.now, input.runId ?? null);
+  // Evidence from before the agent's provider or model changed belongs to the old route.
+  const routeChangedAt = await agentProviderRouteChangedAt(db, input);
   const rows = await db
     .select({
       id: heartbeatRuns.id,
@@ -181,6 +205,7 @@ export async function agentProviderLimitCooldown(db: Db, input: {
       eq(heartbeatRuns.companyId, input.companyId),
       eq(heartbeatRuns.agentId, input.agentId),
       gte(heartbeatRuns.startedAt, new Date(now - NATIVE_PROVIDER_LIMIT_WINDOW_MS)),
+      ...(routeChangedAt ? [gte(heartbeatRuns.startedAt, routeChangedAt)] : []),
       ...(input.runId ? [ne(heartbeatRuns.id, input.runId)] : []),
       ...credentialEvidenceFilter(input.credential),
       // Another quota's limits, and its successes, say nothing about this one.

@@ -6,7 +6,7 @@ import express from "express";
 import request from "supertest";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { and, eq } from "drizzle-orm";
-import { agents, agentConfigRevisions, activityLog, builtInManagedResources, companies, companyMemberships, connectionGrants, createDb, environments, issues, toolConnections, toolConnectionInstalls } from "@paperclipai/db";
+import { agents, agentConfigRevisions, activityLog, builtInManagedResources, companies, companyMemberships, connectionGrants, createDb, environments, heartbeatRuns, issues, toolConnections, toolConnectionInstalls } from "@paperclipai/db";
 import { agentRoutes } from "../routes/agents.js";
 import { issueRoutes } from "../routes/issues.js";
 import * as issueServices from "../services/issues.js";
@@ -93,6 +93,41 @@ describePostgres("agent configuration save latency", () => {
     expect(response.status, JSON.stringify(response.body)).toBe(200);
     expect((await readAgent()).adapterConfig.model).toBe("gpt-5.6-luna");
     expect(allocate).not.toHaveBeenCalled(); expect(probe).not.toHaveBeenCalled(); expect(globalThis.fetch).not.toHaveBeenCalled();
+  });
+
+  /** A wake parked behind a provider limit, due a day from now. */
+  async function parkedProviderLimitWake() {
+    const [waitRun] = await db.insert(heartbeatRuns).values({
+      companyId: agent.companyId, agentId: agent.id, invocationSource: "assignment", status: "cancelled",
+      errorCode: "provider_limit_wait", finishedAt: new Date(), resultJson: { providerLimitWait: { sourceRunId: randomUUID() } },
+    }).returning();
+    const parkedUntil = new Date(Date.now() + 24 * 60 * 60_000);
+    const [parked] = await db.insert(heartbeatRuns).values({
+      companyId: agent.companyId, agentId: agent.id, invocationSource: "assignment", status: "scheduled_retry",
+      retryOfRunId: waitRun.id, scheduledRetryReason: "ai_connection_pool_wait", scheduledRetryAt: parkedUntil,
+      contextSnapshot: { scheduledRetryAt: parkedUntil.toISOString() },
+    }).returning();
+    return { id: parked.id, parkedUntil };
+  }
+  const parkedRetryAt = async (id: string) => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, id)))[0]!.scheduledRetryAt!;
+
+  it("rechecks a wake parked behind a provider limit when the agent's model changes", async () => {
+    await db.update(agents).set({ runtimeConfig: { aiConnection: binding } }).where(eq(agents.id, agent.id));
+    const wake = await parkedProviderLimitWake();
+    const response = await request(app).patch(`/api/agents/${agent.id}`).send({ adapterConfig: { model: "gpt-5.6-luna" } });
+    expect(response.status, JSON.stringify(response.body)).toBe(200);
+    expect((await parkedRetryAt(wake.id)).getTime()).toBeLessThanOrEqual(Date.now());
+    const [activity] = await db.select().from(activityLog)
+      .where(and(eq(activityLog.runId, wake.id), eq(activityLog.action, "issue.scheduled_retry_retry_now")));
+    expect(activity?.details).toMatchObject({ source: "provider_limit_recheck", reason: "provider_route_changed" });
+  });
+
+  it("keeps a wake parked behind a provider limit when only the agent's name changes", async () => {
+    await db.update(agents).set({ runtimeConfig: { aiConnection: binding } }).where(eq(agents.id, agent.id));
+    const wake = await parkedProviderLimitWake();
+    const response = await request(app).patch(`/api/agents/${agent.id}`).send({ name: "Renamed configuration agent" });
+    expect(response.status, JSON.stringify(response.body)).toBe(200);
+    expect((await parkedRetryAt(wake.id)).getTime()).toBe(wake.parkedUntil.getTime());
   });
 
   it("renames generated chat titles for each user while preserving custom titles and other tasks", async () => {

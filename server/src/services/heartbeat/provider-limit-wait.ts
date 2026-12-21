@@ -204,6 +204,8 @@ export type ProviderLimitWaitRelease =
   | "ai_connection_changed"
   /** An account was revoked or removed, so limits reported on it no longer apply. */
   | "ai_connection_revoked"
+  /** The agent's adapter, provider or model changed, so limits reported on its old route no longer apply. */
+  | "provider_route_changed"
   /** Someone replied on the task; the reply rechecks the wait now. */
   | "user_reply";
 
