@@ -225,6 +225,12 @@ const admissionWaitMessages: Record<string, string> = {
   [UNPRICED_USAGE_WAIT]: "Waiting because recorded usage has no price. Check Costs, or allow unpriced usage in the budget policy.",
 };
 
+/** Stable reason shown while queued work sits on an agent whose status is `error`
+ * (DAR-7545). The agent's own error text is never shown here; it can carry diagnostics. */
+export const AGENT_ERROR_WAIT_REASON = "agent_error";
+const AGENT_ERROR_WAIT_MESSAGE = "Waiting because the assigned agent is in an error state after a failed run. "
+  + "The queued task starts automatically once the agent is idle again; a board operator can clear the agent's error to resume it now.";
+
 /** Recognize old persisted failures without displaying arbitrary run error text. */
 function deniedProjectId(issue: ProjectionIssue, run?: ProjectionRun): string | null | undefined {
   const historical = run?.errorCode === "setup_failed" && run.error === "Project is outside this low-trust boundary.";
@@ -320,6 +326,9 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
   if (run.status === "queued" && waiting && !waiting.personRequested && run.agentId === issue.assigneeAgentId
       && now - waiting.queuedAt >= WAITING_CONTINUATION_MOVE_FORWARD_MS)
     return { ...base, state: "working", canRetry: true, retryAction: "move_forward" };
+  // A queued run held behind an agent in error says why; it resumes when the agent is idle.
+  if (run.status === "queued" && agent?.status === "error" && run.agentId === issue.assigneeAgentId)
+    return { ...base, state: "working", retryWait: { reason: AGENT_ERROR_WAIT_REASON, message: AGENT_ERROR_WAIT_MESSAGE } };
   if (["running", "queued"].includes(run.status)) return { ...base, state: "working" };
   // Paperclip is continuing the task by itself: no failed attempt and no Retry.
   if (input.freshContinuation?.state === "continuing") {

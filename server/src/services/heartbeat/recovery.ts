@@ -3216,11 +3216,19 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     ])).catch(() => {
       logger.error({ errorKind: "agent_status_reconciliation_failed" }, "stranded agent status repair failed");
     });
-    await createHeartbeatAgentStatus(db).clearProcessLostErrors(() => new Set([
+    // DAR-7545: an agent returned to idle resumes its queued runs now instead of
+    // waiting for the next wake, so queued work never sits behind a cleared error.
+    const clearedAgentIds = await createHeartbeatAgentStatus(db).clearProcessLostErrors(() => new Set([
       ...activeRunExecutions, ...runningProcesses.keys(), ...adapterExecutionControls.keys(),
     ])).catch(() => {
       logger.error({ errorKind: "process_lost_error_clear_failed" }, "process_lost agent error clear failed");
+      return [] as string[];
     });
+    for (const clearedAgentId of clearedAgentIds) {
+      await startNextQueuedRunForAgent(clearedAgentId).catch(() => {
+        logger.error({ errorKind: "process_lost_cleared_resume_failed" }, "resume of queued runs after process_lost clear failed");
+      });
+    }
 
     return { reaped: reaped.length, runIds: reaped };
   }

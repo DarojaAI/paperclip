@@ -100,6 +100,25 @@ describe("queued dependency wait presentation", () => {
   });
 });
 
+describe("queued run behind an agent in error (DAR-7545)", () => {
+  const queued = { ...run, status: "queued", errorCode: null, error: null, resultJson: null };
+  const todo = { ...issue, status: "todo" };
+  it("names the agent error as the wait reason without offering Retry or showing the raw error", () => {
+    const presentation = projectTaskInterruption(todo, { run: queued, agent: { status: "error", pauseReason: null }, paused: false, approval: false });
+    expect(presentation).toMatchObject({ responsibility: "system", state: "working", canRetry: false,
+      retryWait: { reason: "agent_error", message: expect.stringContaining("starts automatically") } });
+  });
+  it("shows plain working state once the agent is idle again", () => {
+    const presentation = projectTaskInterruption(todo, { run: queued, agent, paused: false, approval: false });
+    expect(presentation).toMatchObject({ state: "working" });
+    expect(presentation?.retryWait).toBeUndefined();
+  });
+  it("does not apply to another agent's queued run", () => {
+    const presentation = projectTaskInterruption(todo, { run: { ...queued, agentId: "other" }, agent: { status: "error", pauseReason: null }, paused: false, approval: false });
+    expect(presentation?.retryWait).toBeUndefined();
+  });
+});
+
 describe("never-started task refused by admission", () => {
   const todo = { ...issue, status: "todo" };
   const admissionWait = { id: "wake", status: "skipped", reason: "budget.blocked", agentId: "agent" };
