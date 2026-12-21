@@ -119,7 +119,7 @@ function credentialEvidenceFilter(credential: ProviderLimitCredential) {
  * from runs that started before this moment never holds the agent.
  */
 export async function agentProviderRouteChangedAt(db: Db, input: { companyId: string; agentId: string }): Promise<Date | null> {
-  const side = (column: typeof agentConfigRevisions.beforeConfig, key: string) =>
+  const side = (column: typeof agentConfigRevisions.beforeConfig | typeof agentConfigRevisions.afterConfig, key: string) =>
     sql`${column} #>> ${`{adapterConfig,${key}}`}`;
   const differs = ["provider", "model", "acpxAgent"].map(key =>
     sql`${side(agentConfigRevisions.beforeConfig, key)} is distinct from ${side(agentConfigRevisions.afterConfig, key)}`);
