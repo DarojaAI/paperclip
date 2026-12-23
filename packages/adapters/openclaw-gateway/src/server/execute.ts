@@ -838,6 +838,50 @@ class GatewayWsClient {
   }
 }
 
+// DAR-7591: the gateway reports a run that is still waiting for a lane slot as
+// `{ status: "pending", timeoutPhase: "queue" }` from agent.wait. Queue time must
+// not be charged against the execution wait budget.
+const DEFAULT_QUEUE_WAIT_TIMEOUT_MS = 2 * 60 * 60 * 1000;
+const QUEUE_POLL_INTERVAL_MS = 5_000;
+
+function isQueuedWaitPayload(payload: Record<string, unknown> | null | undefined): boolean {
+  const status = nonEmpty(payload?.status)?.toLowerCase();
+  const phase = nonEmpty(payload?.timeoutPhase)?.toLowerCase();
+  return status === "pending" && phase === "queue";
+}
+
+// Ending a client-side wait does not stop accepted gateway work, so a run that
+// Paperclip stops waiting for must be aborted to release its lane slot.
+// Best effort: an abort failure must not mask the original timeout result.
+async function abortGatewayRun(params: {
+  client: GatewayWsClient;
+  runId: string;
+  sessionKey: string | null;
+  timeoutMs: number;
+  onLog: AdapterExecutionContext["onLog"];
+}): Promise<void> {
+  try {
+    const result = await params.client.request<Record<string, unknown>>(
+      "sessions.abort",
+      {
+        runId: params.runId,
+        ...(params.sessionKey ? { key: params.sessionKey } : {}),
+      },
+      { timeoutMs: params.timeoutMs },
+    );
+    await params.onLog(
+      "stdout",
+      `[openclaw-gateway] aborted gateway run runId=${params.runId} status=${nonEmpty(result?.status) ?? "unknown"}\n`,
+    );
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    await params.onLog(
+      "stderr",
+      `[openclaw-gateway] failed to abort gateway run runId=${params.runId}: ${message}\n`,
+    );
+  }
+}
+
 async function autoApproveDevicePairing(params: {
   url: string;
   headers: Record<string, string>;
@@ -1087,6 +1131,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   const timeoutMs = timeoutSec > 0 ? timeoutSec * 1000 : 0;
   const connectTimeoutMs = timeoutMs > 0 ? Math.min(timeoutMs, 15_000) : 10_000;
   const waitTimeoutMs = parseOptionalPositiveInteger(ctx.config.waitTimeoutMs) ?? (timeoutMs > 0 ? timeoutMs : 30_000);
+  const queueWaitTimeoutMs =
+    parseOptionalPositiveInteger(ctx.config.queueWaitTimeoutMs) ?? DEFAULT_QUEUE_WAIT_TIMEOUT_MS;
 
   const payloadTemplate = parseObject(ctx.config.payloadTemplate);
   const transportHint = nonEmpty(ctx.config.streamTransport) ?? nonEmpty(ctx.config.transport);
@@ -1360,16 +1406,53 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       }
 
       if (acceptedStatus !== "ok") {
-        const waitPayload = await client.request<Record<string, unknown>>(
-          "agent.wait",
-          { runId: acceptedRunId, timeoutMs: waitTimeoutMs },
-          { timeoutMs: waitTimeoutMs + connectTimeoutMs },
-        );
+        // DAR-7591: the gateway answers agent.wait immediately with
+        // { status: "pending", timeoutPhase: "queue" } while the run waits for a
+        // lane slot. Poll in bounded steps so queue time is not charged against
+        // waitTimeoutMs; the execution budget only applies once the run left the queue.
+        const queueStartedAt = Date.now();
+        let waitPayload: Record<string, unknown>;
+        while (true) {
+          waitPayload = await client.request<Record<string, unknown>>(
+            "agent.wait",
+            { runId: acceptedRunId, timeoutMs: waitTimeoutMs },
+            { timeoutMs: waitTimeoutMs + connectTimeoutMs },
+          );
+          latestResultPayload = waitPayload;
+          if (!isQueuedWaitPayload(waitPayload)) break;
 
-        latestResultPayload = waitPayload;
+          const queuedMs = Date.now() - queueStartedAt;
+          if (queuedMs >= queueWaitTimeoutMs) {
+            await abortGatewayRun({
+              client,
+              runId: acceptedRunId,
+              sessionKey: nonEmpty(agentParams.sessionKey) ?? null,
+              timeoutMs: connectTimeoutMs,
+              onLog: ctx.onLog,
+            });
+            return {
+              exitCode: 1,
+              signal: null,
+              timedOut: true,
+              errorMessage: `OpenClaw gateway run stayed in the lane queue for ${queuedMs}ms (limit ${queueWaitTimeoutMs}ms) and was aborted`,
+              errorCode: "openclaw_gateway_queue_timeout",
+              resultJson: waitPayload,
+            };
+          }
+          await new Promise((r) =>
+            setTimeout(r, Math.min(QUEUE_POLL_INTERVAL_MS, queueWaitTimeoutMs - queuedMs)),
+          );
+        }
 
         const waitStatus = nonEmpty(waitPayload?.status)?.toLowerCase() ?? "";
         if (waitStatus === "timeout") {
+          await abortGatewayRun({
+            client,
+            runId: acceptedRunId,
+            sessionKey: nonEmpty(agentParams.sessionKey) ?? null,
+            timeoutMs: connectTimeoutMs,
+            onLog: ctx.onLog,
+          });
           return {
             exitCode: 1,
             signal: null,

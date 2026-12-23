@@ -58,9 +58,12 @@ The agent request is built as:
 ## Timeouts
 
 - `timeoutSec` controls adapter-level request budget
-- `waitTimeoutMs` controls `agent.wait.timeoutMs`
+- `waitTimeoutMs` controls `agent.wait.timeoutMs` for the execution phase. Time spent waiting for a gateway lane slot is not counted against it.
+- `queueWaitTimeoutMs` (default 2 hours) limits how long a run may stay in the gateway lane queue. The adapter polls `agent.wait` while the gateway reports `status: pending, timeoutPhase: queue`.
 
-If `agent.wait` returns `timeout`, adapter returns `openclaw_gateway_wait_timeout`.
+If `agent.wait` returns `timeout`, the adapter sends `sessions.abort` for the run to release its lane slot, then returns `openclaw_gateway_wait_timeout`.
+
+If the run stays queued past `queueWaitTimeoutMs`, the adapter sends `sessions.abort` and returns `openclaw_gateway_queue_timeout`.
 
 ## Log Format
 

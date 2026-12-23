@@ -9,6 +9,10 @@ const websocketState = vi.hoisted(() => ({
   events: [] as string[],
   messages: [] as string[],
   assistantChunks: [] as Array<{ delta: string; text?: string }>,
+  agentStatus: "ok" as string,
+  waitResponses: [] as Array<Record<string, unknown>>,
+  waitFallback: { status: "ok" } as Record<string, unknown>,
+  requests: [] as Array<{ method: string; params: unknown }>,
 }));
 
 vi.mock("ws", async () => {
@@ -38,7 +42,8 @@ vi.mock("ws", async () => {
     }
 
     send(payload: string) {
-      const request = JSON.parse(payload) as { id: string; method: string; params?: { message?: string } };
+      const request = JSON.parse(payload) as { id: string; method: string; params?: { message?: string; [key: string]: unknown } };
+      websocketState.requests.push({ method: request.method, params: request.params });
       if (request.method === "agent") websocketState.messages.push(request.params?.message ?? "");
       websocketState.events.push(`send:${request.method}`);
       if (request.method === "agent" && websocketState.failAgentRequests > 0) {
@@ -50,7 +55,13 @@ vi.mock("ws", async () => {
       }
       const responsePayload = request.method === "connect"
         ? { protocol: 3 }
-        : { status: "ok", runId: "remote-run-1", summary: "done" };
+        : request.method === "agent"
+          ? { status: websocketState.agentStatus, runId: "remote-run-1", summary: "done" }
+          : request.method === "agent.wait"
+            ? (websocketState.waitResponses.shift() ?? websocketState.waitFallback)
+            : request.method === "sessions.abort"
+              ? { ok: true, abortedRunId: "remote-run-1", status: "aborted" }
+              : { status: "ok", runId: "remote-run-1", summary: "done" };
       queueMicrotask(() => {
         if (request.method === "agent") {
           for (const data of websocketState.assistantChunks) {
@@ -81,6 +92,7 @@ import { execute } from "./execute.js";
 function createContext(input: {
   onDispatch?: () => void;
   onLog?: AdapterExecutionContext["onLog"];
+  config?: Record<string, unknown>;
 } = {}): AdapterExecutionContext {
   return {
     runId: "run-1",
@@ -101,6 +113,7 @@ function createContext(input: {
       url: "ws://127.0.0.1:18789",
       disableDeviceAuth: true,
       timeoutSec: 1,
+      ...input.config,
     },
     context: {
       issueId: "issue-1",
@@ -120,6 +133,10 @@ describe("openclaw_gateway execute dispatch boundary", () => {
     websocketState.events = [];
     websocketState.messages = [];
     websocketState.assistantChunks = [];
+    websocketState.agentStatus = "ok";
+    websocketState.waitResponses = [];
+    websocketState.waitFallback = { status: "ok" };
+    websocketState.requests = [];
   });
 
   afterEach(() => {
@@ -248,5 +265,58 @@ describe("openclaw_gateway execute dispatch boundary", () => {
     });
     expect(websocketState.connectionAttempts).toBe(1);
     expect(onDispatch).toHaveBeenCalledTimes(1);
+  });
+
+  describe("gateway lane queue wait (DAR-7591)", () => {
+    const queued = { runId: "remote-run-1", status: "pending", timeoutPhase: "queue", providerStarted: false };
+    const requestsFor = (method: string) => websocketState.requests.filter((r) => r.method === method);
+
+    it("does not count lane queue time against the run wait budget", async () => {
+      vi.useFakeTimers();
+      websocketState.agentStatus = "accepted";
+      websocketState.waitResponses = [queued, queued, queued, { runId: "remote-run-1", status: "ok" }];
+
+      const resultPromise = execute(createContext({ config: { waitTimeoutMs: 1_000 } }));
+      await vi.advanceTimersByTimeAsync(30_000);
+      const result = await resultPromise;
+
+      expect(result).toMatchObject({ exitCode: 0, timedOut: false });
+      expect(requestsFor("agent.wait")).toHaveLength(4);
+      expect(requestsFor("agent.wait").at(-1)?.params).toMatchObject({ runId: "remote-run-1", timeoutMs: 1_000 });
+      expect(requestsFor("sessions.abort")).toHaveLength(0);
+    });
+
+    it("aborts the gateway run when the execution wait times out", async () => {
+      websocketState.agentStatus = "accepted";
+      websocketState.waitResponses = [{ runId: "remote-run-1", status: "timeout" }];
+
+      const result = await execute(createContext());
+
+      expect(result).toMatchObject({
+        exitCode: 1,
+        timedOut: true,
+        errorCode: "openclaw_gateway_wait_timeout",
+      });
+      expect(requestsFor("sessions.abort")).toHaveLength(1);
+      expect(requestsFor("sessions.abort")[0]?.params).toMatchObject({ runId: "remote-run-1" });
+    });
+
+    it("aborts and reports a queue timeout when the run never leaves the lane queue", async () => {
+      vi.useFakeTimers();
+      websocketState.agentStatus = "accepted";
+      websocketState.waitFallback = queued;
+
+      const resultPromise = execute(createContext({ config: { queueWaitTimeoutMs: 12_000 } }));
+      await vi.advanceTimersByTimeAsync(60_000);
+      const result = await resultPromise;
+
+      expect(result).toMatchObject({
+        exitCode: 1,
+        timedOut: true,
+        errorCode: "openclaw_gateway_queue_timeout",
+      });
+      expect(requestsFor("sessions.abort")).toHaveLength(1);
+      expect(requestsFor("sessions.abort")[0]?.params).toMatchObject({ runId: "remote-run-1" });
+    });
   });
 });
