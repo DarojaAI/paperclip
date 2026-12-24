@@ -44,6 +44,7 @@ vi.mock("../adapters/index.ts", async () => {
 });
 
 import { heartbeatService } from "../services/heartbeat.ts";
+import { queuedRunDispatchFacts } from "../services/heartbeat/queued-run-line.ts";
 import { legacyExecutionNeedsReconciliationWithEvidence } from "../services/legacy-execution-recovery.ts";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
@@ -344,5 +345,250 @@ describeEmbeddedPostgres("deferred wake promotion after a queued holder is withd
     expect(runs[0]?.wakeupRequestId).toBe(deferred!.id);
     await drainHeartbeatRunsToQuiescence(db, heartbeat);
     expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runs[0]!.id)))[0]?.status).toBe("succeeded");
+  });
+
+  async function seedChatWithQueuedMonitor() {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const issueId = randomUUID();
+    const holderRunId = randomUUID();
+    const holderWakeId = randomUUID();
+    const issuePrefix = `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`;
+    await db.insert(companies).values({
+      id: companyId, name: "Paperclip", issuePrefix, requireBoardApprovalForNewAgents: false,
+      defaultResponsibleUserId: "responsible-user",
+    });
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "responsible-user",
+      status: "active", membershipRole: "member" });
+    await db.insert(agents).values({
+      id: agentId, companyId, name: "Chat owner", role: "engineer", status: "idle", adapterType: "process",
+      adapterConfig: {}, runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } }, permissions: {},
+    });
+
+    await db.insert(agentWakeupRequests).values({
+      id: holderWakeId, companyId, agentId, source: "automation", triggerDetail: "system",
+      reason: "issue_monitor_due", payload: { issueId }, status: "queued",
+    });
+    await db.insert(heartbeatRuns).values({
+      id: holderRunId, companyId, agentId, invocationSource: "automation", triggerDetail: "system",
+      status: "queued", wakeupRequestId: holderWakeId,
+      contextSnapshot: { issueId, taskId: issueId, wakeReason: "issue_monitor_due" },
+    });
+    await db.update(agentWakeupRequests).set({ runId: holderRunId }).where(eq(agentWakeupRequests.id, holderWakeId));
+    await db.insert(issues).values({
+      id: issueId, companyId, title: "Operator chat", status: "in_progress", priority: "medium",
+      assigneeAgentId: agentId, scope: "chat", conversationAgentId: agentId,
+      conversationUserId: "responsible-user", conversationState: "active",
+      executionRunId: holderRunId,
+      issueNumber: 1, identifier: `${issuePrefix}-1`,
+    });
+    return { companyId, agentId, issueId, holderRunId, holderWakeId };
+  }
+
+  it("supersedes a queued automated run when an operator comments on its conversation", async () => {
+    const { agentId, issueId, holderRunId, holderWakeId } = await seedChatWithQueuedMonitor();
+
+    const operatorRun = await heartbeat.wakeup(agentId, {
+      source: "on_demand",
+      triggerDetail: "manual",
+      reason: "issue_commented",
+      payload: { issueId },
+      contextSnapshot: { issueId, taskId: issueId, wakeReason: "issue_commented" },
+      requestedByActorType: "user",
+      requestedByActorId: "responsible-user",
+      idempotencyKey: `conversation-comment:${randomUUID()}`,
+    });
+    expect(operatorRun).not.toBeNull();
+
+    const holder = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, holderRunId)).then((r) => r[0]);
+    expect(holder?.status).toBe("cancelled");
+    expect(holder?.errorCode).toBe("superseded_by_operator_comment");
+    expect(holder?.startedAt).toBeNull();
+    const holderWake = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, holderWakeId)).then((r) => r[0]);
+    expect(holderWake?.status).toBe("cancelled");
+    // The monitor was consumed when it queued the run, so its wake waits behind the comment instead of being lost.
+    const monitorWakes = await deferredWakesFor(agentId);
+    expect(monitorWakes.map((wake) => wake.reason)).toEqual(["issue_monitor_due"]);
+
+    const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId));
+    const commentRuns = runs.filter((run) => run.id !== holderRunId);
+    expect(commentRuns).toHaveLength(1);
+    const commentWake = await db.select().from(agentWakeupRequests)
+      .where(eq(agentWakeupRequests.id, commentRuns[0]!.wakeupRequestId!)).then((r) => r[0]);
+    expect(commentWake?.requestedByActorType).toBe("user");
+    expect(commentWake?.reason).toBe("issue_commented");
+    await drainHeartbeatRunsToQuiescence(db, heartbeat);
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, commentRuns[0]!.id)))[0]?.status).toBe("succeeded");
+    const [resumed] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, monitorWakes[0]!.id));
+    expect(resumed?.status).not.toBe("deferred_issue_execution");
+    expect(resumed?.runId).toBeTruthy();
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, resumed!.runId!)))[0]?.status).toBe("succeeded");
+  });
+
+  it("runs a later operator comment before the automated wake it postponed", async () => {
+    const { agentId, issueId } = await seedChatWithQueuedMonitor();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    mockAdapterExecute.mockImplementationOnce(async () => {
+      await gate;
+      return { exitCode: 0, signal: null, timedOut: false, errorMessage: null, summary: "First reply.",
+        provider: "test", model: "test-model" };
+    });
+    const comment = () => heartbeat.wakeup(agentId, {
+      source: "on_demand", triggerDetail: "manual", reason: "issue_commented", payload: { issueId },
+      contextSnapshot: { issueId, taskId: issueId, wakeReason: "issue_commented" },
+      requestedByActorType: "user", requestedByActorId: "responsible-user",
+      idempotencyKey: `conversation-comment:${randomUUID()}`,
+    });
+
+    expect(await comment()).not.toBeNull();
+    await vi.waitFor(() => expect(mockAdapterExecute).toHaveBeenCalledTimes(1), { timeout: 15_000 });
+    await comment();
+    release();
+    await drainHeartbeatRunsToQuiescence(db, heartbeat);
+
+    const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId));
+    // Promotion rewrites the wake row's reason, so read what each run was started for from its context.
+    const startedReasons = runs.filter((run) => run.startedAt)
+      .sort((a, b) => a.startedAt!.getTime() - b.startedAt!.getTime())
+      .map((run) => (run.contextSnapshot as Record<string, unknown> | null)?.wakeReason);
+    expect(startedReasons.slice(0, 3)).toEqual(["issue_commented", "issue_commented", "issue_monitor_due"]);
+  });
+
+  it("keeps a queued run that a person already requested when an operator comments", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const issueId = randomUUID();
+    const holderRunId = randomUUID();
+    const holderWakeId = randomUUID();
+    const issuePrefix = `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`;
+    await db.insert(companies).values({
+      id: companyId, name: "Paperclip", issuePrefix, requireBoardApprovalForNewAgents: false,
+      defaultResponsibleUserId: "responsible-user",
+    });
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "responsible-user",
+      status: "active", membershipRole: "member" });
+    await db.insert(agents).values({
+      id: agentId, companyId, name: "Chat owner", role: "engineer", status: "idle", adapterType: "process",
+      adapterConfig: {}, runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } }, permissions: {},
+    });
+    await db.insert(agentWakeupRequests).values({
+      id: holderWakeId, companyId, agentId, source: "on_demand", triggerDetail: "manual",
+      reason: "issue_assigned", payload: { issueId }, status: "queued",
+      requestedByActorType: "user", requestedByActorId: "responsible-user",
+    });
+    await db.insert(heartbeatRuns).values({
+      id: holderRunId, companyId, agentId, invocationSource: "on_demand", triggerDetail: "manual",
+      status: "queued", wakeupRequestId: holderWakeId,
+      contextSnapshot: { issueId, taskId: issueId, wakeReason: "issue_assigned" },
+    });
+    await db.update(agentWakeupRequests).set({ runId: holderRunId }).where(eq(agentWakeupRequests.id, holderWakeId));
+    await db.insert(issues).values({
+      id: issueId, companyId, title: "Person-requested queued work", status: "in_progress", priority: "medium",
+      assigneeAgentId: agentId, scope: "chat", conversationAgentId: agentId,
+      conversationUserId: "responsible-user", conversationState: "active",
+      executionRunId: holderRunId,
+      issueNumber: 1, identifier: `${issuePrefix}-1`,
+    });
+
+    const followUpRun = await heartbeat.wakeup(agentId, {
+      source: "on_demand",
+      triggerDetail: "manual",
+      reason: "issue_commented",
+      payload: { issueId },
+      contextSnapshot: { issueId, taskId: issueId, wakeReason: "issue_commented" },
+      requestedByActorType: "user",
+      requestedByActorId: "responsible-user",
+      idempotencyKey: `conversation-comment:${randomUUID()}`,
+    });
+    // The holder is already a person's run, so the comment waits behind it.
+    expect(followUpRun).toBeNull();
+    expect(await deferredWakesFor(agentId)).toHaveLength(1);
+    const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId));
+    expect(runs.map((run) => run.id)).toEqual([holderRunId]);
+    // The deferred comment starts nothing, so dispatch the holder here.
+    await heartbeat.resumeQueuedRunsForAgent(companyId, agentId);
+    // The drain can add recovery runs, so only the holder's result is checked after it.
+    await drainHeartbeatRunsToQuiescence(db, heartbeat);
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, holderRunId)))[0]?.status).toBe("succeeded");
+  });
+
+  it("merges an operator comment on a work issue into the queued automated run", async () => {
+    const { companyId, assigneeAgentId, issueId, holderRunId, otherAgentId } = await seed();
+    // Give the seeded queued holder to the assignee, so the comment wakes its owner.
+    await db.update(agentWakeupRequests).set({ agentId: assigneeAgentId, reason: "issue_monitor_due" })
+      .where(eq(agentWakeupRequests.agentId, otherAgentId));
+    await db.update(heartbeatRuns).set({ agentId: assigneeAgentId }).where(eq(heartbeatRuns.id, holderRunId));
+    await db.update(issues).set({ executionRunId: holderRunId }).where(eq(issues.id, issueId));
+
+    const followUpRun = await heartbeat.wakeup(assigneeAgentId, {
+      source: "on_demand",
+      triggerDetail: "manual",
+      reason: "issue_commented",
+      payload: { issueId },
+      contextSnapshot: { issueId, taskId: issueId, wakeReason: "issue_commented" },
+      requestedByActorType: "user",
+      requestedByActorId: "responsible-user",
+    });
+    expect(followUpRun?.id).toBe(holderRunId);
+    const holder = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, holderRunId)).then((r) => r[0]);
+    expect(holder?.errorCode).not.toBe("superseded_by_operator_comment");
+    // The merged run now sorts as a person's run.
+    const { facts: [facts] } = await queuedRunDispatchFacts(db, {
+      agent: { id: assigneeAgentId, companyId }, queuedRuns: [holder!], dependencyReadiness: new Map(),
+      issueById: new Map([[issueId, { status: "in_progress", priority: "medium" }]]), now: new Date(),
+    });
+    expect(facts!.requestedByUser).toBe(true);
+    await drainHeartbeatRunsToQuiescence(db, heartbeat);
+  });
+
+  it("does not supersede the assignee's queued run when the comment wakes another agent", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const otherAgentId = randomUUID();
+    const issueId = randomUUID();
+    const holderRunId = randomUUID();
+    const holderWakeId = randomUUID();
+    const issuePrefix = `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`;
+    await db.insert(companies).values({
+      id: companyId, name: "Paperclip", issuePrefix, requireBoardApprovalForNewAgents: false,
+      defaultResponsibleUserId: "responsible-user",
+    });
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "responsible-user",
+      status: "active", membershipRole: "member" });
+    await db.insert(agents).values([agentId, otherAgentId].map((id) => ({
+      id, companyId, name: `Agent ${id.slice(0, 8)}`, role: "engineer", status: "idle", adapterType: "process",
+      adapterConfig: {}, runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } }, permissions: {},
+    })));
+    await db.insert(agentWakeupRequests).values({
+      id: holderWakeId, companyId, agentId: otherAgentId, source: "automation", triggerDetail: "system",
+      reason: "issue_monitor_due", payload: { issueId }, status: "queued",
+    });
+    await db.insert(heartbeatRuns).values({
+      id: holderRunId, companyId, agentId: otherAgentId, invocationSource: "automation", triggerDetail: "system",
+      status: "queued", wakeupRequestId: holderWakeId,
+      contextSnapshot: { issueId, taskId: issueId, wakeReason: "issue_monitor_due" },
+    });
+    await db.update(agentWakeupRequests).set({ runId: holderRunId }).where(eq(agentWakeupRequests.id, holderWakeId));
+    await db.insert(issues).values({
+      id: issueId, companyId, title: "Another agent is queued", status: "in_progress", priority: "medium",
+      assigneeAgentId: otherAgentId, executionRunId: holderRunId,
+      issueNumber: 1, identifier: `${issuePrefix}-1`,
+    });
+
+    const operatorRun = await heartbeat.wakeup(agentId, {
+      source: "on_demand",
+      triggerDetail: "manual",
+      reason: "issue_commented",
+      payload: { issueId },
+      contextSnapshot: { issueId, taskId: issueId, wakeReason: "issue_commented" },
+      requestedByActorType: "user",
+      requestedByActorId: "responsible-user",
+      idempotencyKey: `conversation-comment:${randomUUID()}`,
+    });
+    expect(operatorRun).toBeNull();
+    const holder = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, holderRunId)).then((r) => r[0]);
+    expect(holder?.errorCode).not.toBe("superseded_by_operator_comment");
+    await drainHeartbeatRunsToQuiescence(db, heartbeat);
   });
 });

@@ -132,7 +132,9 @@ export async function queuedRunDispatchFacts<R extends QueuedRunDispatchRun>(
 ): Promise<{ facts: Array<QueuedRunDispatchFacts & { run: R }>; dispatchInput: QueuedRunDispatchInput; personOriginChecked: boolean }> {
   const { agent, queuedRuns, dependencyReadiness, issueById, now } = input;
   const wakeReasonOf = (run: R) => readNonEmptyString(parseObject(run.contextSnapshot).wakeReason);
-  const personOriginChecked = queuedRuns.length > 1;
+  // A single queued operator wake must still be person-tier: do not skip the
+  // origin queries just because this agent has only one queued run.
+  const personOriginChecked = queuedRuns.length > 0;
   const requestIds = [...new Set(queuedRuns.flatMap(run => run.wakeupRequestId ? [run.wakeupRequestId] : []))];
   const userRequests = personOriginChecked && requestIds.length
     ? await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(

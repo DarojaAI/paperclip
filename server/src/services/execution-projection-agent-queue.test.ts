@@ -81,6 +81,28 @@ const minutesAgo = (minutes: number) => new Date(now.getTime() - minutes * 60_00
     });
   });
 
+  it("treats a lone queued operator issue_commented run as person-priority", async () => {
+    const f = await fixture({ maxConcurrentRuns: 1, running: 1 });
+    const issueId = randomUUID(), runId = randomUUID(), wakeupRequestId = randomUUID();
+    await db.insert(issues).values({ id: issueId, companyId: f.companyId, title: "Operator chat", assigneeAgentId: f.agentId,
+      status: "in_progress", priority: "low" });
+    await db.insert(agentWakeupRequests).values({ id: wakeupRequestId, companyId: f.companyId, agentId: f.agentId,
+      source: "on_demand", triggerDetail: "manual", reason: "issue_commented", status: "queued",
+      requestedByActorType: "user", requestedByActorId: "board-user" });
+    await db.insert(heartbeatRuns).values({ id: runId, companyId: f.companyId, agentId: f.agentId, status: "queued",
+      issueId, wakeupRequestId, createdAt: minutesAgo(1),
+      contextSnapshot: { issueId, wakeReason: "issue_commented" } });
+
+    const [runRow] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    const { facts: [facts], personOriginChecked } = await queuedRunDispatchFacts(db, {
+      agent: { id: f.agentId, companyId: f.companyId }, queuedRuns: [runRow!], dependencyReadiness: new Map(),
+      issueById: new Map([[issueId, { status: "in_progress", priority: "low" }]]), now,
+    });
+    expect(personOriginChecked).toBe(true);
+    expect(facts!.requestedByUser).toBe(true);
+    expect(queuedRunDispatchClass(facts!, now)).toBe("person");
+  });
+
   it("names the routine's open execution that holds a queued routine task, before the agent's limit", async () => {
     const f = await fixture({ maxConcurrentRuns: 20, running: 0 });
     const routineId = randomUUID();

@@ -4479,6 +4479,103 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             }
           }
 
+          // An operator comment must not wait behind a queued automated
+          // monitor/work run on the same conversation. A conversation cannot
+          // merge the comment into that run, so withdraw the queued holder so
+          // the operator comment goes through ordinary admission and dispatch
+          // ordering (slot limits still apply). A queued run that a person
+          // already requested, a manual native hold, and any running run keep
+          // the existing defer/coalesce behavior.
+          const operatorCommentWake =
+            opts.requestedByActorType === "user" &&
+            (reason === "issue_commented" || reason === "issue_reopened_via_comment") &&
+            !opts.queuedCommentInterruptId &&
+            !opts.queuedCommentRequestId;
+          if (
+            activeExecutionRun &&
+            isConversation(issue) &&
+            !manualExecutionHold &&
+            activeExecutionRun.status === "queued" &&
+            activeExecutionRun.agentId === agentId &&
+            operatorCommentWake
+          ) {
+            const [holderWake] = activeExecutionRun.wakeupRequestId
+              ? await tx
+                  .select()
+                  .from(agentWakeupRequests)
+                  .where(eq(agentWakeupRequests.id, activeExecutionRun.wakeupRequestId))
+              : [undefined];
+            if (holderWake?.requestedByActorType !== "user") {
+              const now = new Date();
+              const cancelMessage = "Cancelled because an operator comment superseded the queued automated run";
+              await notifyInstructionCollection(tx, { companyId: activeExecutionRun.companyId, runId: activeExecutionRun.id });
+              await notifyExternalAgentSettlement(tx, { companyId: activeExecutionRun.companyId, runId: activeExecutionRun.id });
+              await notifyCancelledWorkspacePreservation(tx, { companyId: activeExecutionRun.companyId, runId: activeExecutionRun.id });
+              await notifyUnsafeWorkspaceExportRunChange(tx, activeExecutionRun);
+              await notifyChatRunMilestones(tx, { companyId: activeExecutionRun.companyId, issueId: issue.id });
+              const cancelled = await tx
+                .update(heartbeatRuns)
+                .set({
+                  status: "cancelled",
+                  finishedAt: now,
+                  error: cancelMessage,
+                  errorCode: "superseded_by_operator_comment",
+                  updatedAt: now,
+                })
+                .where(
+                  and(
+                    eq(heartbeatRuns.id, activeExecutionRun.id),
+                    eq(heartbeatRuns.status, "queued"),
+                  ),
+                )
+                .returning();
+              if (cancelled.length > 0) {
+                cancelledRunsToEmit.push(cancelled[0]);
+                if (activeExecutionRun.wakeupRequestId) {
+                  await tx
+                    .update(agentWakeupRequests)
+                    .set({ status: "cancelled", finishedAt: now, error: cancelMessage, updatedAt: now })
+                    .where(eq(agentWakeupRequests.id, activeExecutionRun.wakeupRequestId));
+                }
+                // The automated work is postponed, not dropped: a monitor is
+                // consumed when it queues its run, so nothing would raise it
+                // again. Hold its wake behind the operator's run.
+                if (holderWake) {
+                  await tx.insert(agentWakeupRequests).values({
+                    companyId: activeExecutionRun.companyId,
+                    agentId: activeExecutionRun.agentId,
+                    source: holderWake.source,
+                    triggerDetail: holderWake.triggerDetail,
+                    reason: holderWake.reason,
+                    payload: {
+                      ...parseObject(holderWake.payload),
+                      issueId: issue.id,
+                      // Promotion takes this after every other saved wake, so
+                      // a later operator comment does not wait behind it.
+                      postponedByOperatorComment: true,
+                      [DEFERRED_WAKE_CONTEXT_KEY]: parseObject(activeExecutionRun.contextSnapshot),
+                    },
+                    status: "deferred_issue_execution",
+                    requestedByActorType: holderWake.requestedByActorType,
+                    requestedByActorId: holderWake.requestedByActorId,
+                  });
+                }
+                await notifyNativeStatusReassessment(tx, { companyId: issue.companyId, issueId: issue.id });
+                await notifyUnsafeWorkspaceExportRecovery(tx, { companyId: issue.companyId, issueId: issue.id });
+                await tx
+                  .update(issues)
+                  .set({
+                    executionRunId: null,
+                    executionAgentNameKey: null,
+                    executionLockedAt: null,
+                    updatedAt: now,
+                  })
+                  .where(eq(issues.id, issue.id));
+                activeExecutionRun = null;
+              }
+            }
+          }
+
           // Availability is advisory: competing clicks may both read it before
           // admission. The existing issue lock serializes the run and deferred
           // receipt checks with the admission below, without another lock owner.

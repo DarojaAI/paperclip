@@ -61,6 +61,44 @@ describe("queued run dispatch order", () => {
     expect(ordered.slice(0, 2).map(entry => entry.id).sort()).toEqual([chat.id, assignment.id].sort());
   });
 
+  it("starts an operator's issue_commented chat run ahead of a higher-priority work run", () => {
+    const operatorComment = run({
+      wakeReason: "issue_commented",
+      requestedByUser: true,
+      priorityRank: 2,
+      createdAt: minutesAgo(1),
+    });
+    const criticalWork = run({
+      wakeReason: "issue_assigned",
+      requestedByUser: false,
+      priorityRank: 0,
+      createdAt: minutesAgo(30),
+    });
+    expect(queuedRunDispatchClass(operatorComment, now)).toBe("person");
+    expect(queuedRunDispatchClass(criticalWork, now)).toBe("work");
+    const ordered = orderQueuedRunsForDispatch([criticalWork, operatorComment], { now, startsSinceRecovery: 0 });
+    expect(ordered[0]!.id).toBe(operatorComment.id);
+  });
+
+  it("promotes an operator comment that arrived while a monitor run was queued on the same issue", () => {
+    const queuedMonitor = run({
+      wakeReason: "issue_monitor_due",
+      requestedByUser: false,
+      priorityRank: 0,
+      createdAt: minutesAgo(10),
+    });
+    const operatorComment = run({
+      wakeReason: "issue_commented",
+      requestedByUser: true,
+      priorityRank: 2,
+      createdAt: minutesAgo(5),
+    });
+    const { started, pending } = dispatch([queuedMonitor, operatorComment], { steps: 2 });
+    expect(started[0]!.id).toBe(operatorComment.id);
+    expect(started[1]!.id).toBe(queuedMonitor.id);
+    expect(pending).toHaveLength(0);
+  });
+
   it("holds recovery wakes while people keep sending work", () => {
     const burst = Array.from({ length: 10 }, () => backlogRecovery());
     const { started, pending } = dispatch(burst, { steps: 40, arrivals: () => [personRetry()] });

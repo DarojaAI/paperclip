@@ -295,7 +295,12 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
               interruptQueueId ? eq(agentWakeupRequests.agentId, run.agentId) : undefined,
             ),
           )
-          .orderBy(asc(agentWakeupRequests.requestedAt))
+          // Automated work an operator comment postponed goes last, though it
+          // was requested before comments that arrived after that one.
+          .orderBy(
+            sql`(${agentWakeupRequests.payload} ->> 'postponedByOperatorComment') is not null`,
+            asc(agentWakeupRequests.requestedAt),
+          )
           .limit(1)
           .then((rows) => rows[0] ?? null);
         if (!row) return null;
