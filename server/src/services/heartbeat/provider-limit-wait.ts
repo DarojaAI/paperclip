@@ -104,12 +104,14 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
     });
     if (!cooldown) return false;
     const resetAt = cooldown.resetAt.toISOString();
+    // Only a person can start a manual run, so the message says that it bypasses the wait.
+    const bypass = "A manual run of this agent starts now; when a run succeeds, Paperclip rechecks its other held work.";
     const message = quotaScope !== null
       // A limit on a separate quota (such as Google's Antigravity CLI for swarms) holds only that kind of work.
       ? `${quotaScopeLabel(quotaScope)} are out of quota for now. Paperclip will try again after ${resetAt}; other work on this agent continues.`
       : cooldown.resetReported
-      ? `This agent's provider usage limit has a reported reset at ${resetAt}. Work is held; a retry must recheck availability before starting work.`
-      : `This agent's provider usage limit has no reported reset time. Work is held; a retry can recheck availability after ${resetAt}; the limit may still apply then.`;
+      ? `This agent's provider usage limit has a reported reset at ${resetAt}. Work is held; a retry must recheck availability before starting work. ${bypass}`
+      : `This agent's provider usage limit has no reported reset time. Work is held; a retry can recheck availability after ${resetAt}; the limit may still apply then. ${bypass}`;
     const cancelled = await setRunStatusIfRunning(run.id, "cancelled", {
       error: message, errorCode: "provider_limit_wait", finishedAt: now,
       resultJson: {
@@ -206,6 +208,8 @@ export type ProviderLimitWaitRelease =
   | "ai_connection_revoked"
   /** The agent's adapter, provider or model changed, so limits reported on its old route no longer apply. */
   | "provider_route_changed"
+  /** A run of the agent succeeded, so its provider may accept work again. */
+  | "run_succeeded"
   /** Someone replied on the task; the reply rechecks the wait now. */
   | "user_reply";
 
@@ -223,6 +227,8 @@ export async function releaseProviderLimitWaits(db: Db, input: {
   runId?: string;
   /** Only waits whose limit was reported on one of these grants. */
   grantIds?: readonly string[];
+  /** Only waits on this quota (null is the default quota); absent means every quota. */
+  quotaScope?: string | null;
   actor?: { actorType: "user" | "agent" | "system" | "plugin"; actorId: string };
   publications?: ActivityPublication[];
   now?: Date;
@@ -251,6 +257,9 @@ export async function releaseProviderLimitWaits(db: Db, input: {
       input.reason === "user_reply"
         ? inArray(waitRun.errorCode, ["provider_limit_wait", "ai_connection_pool_exhausted"])
         : eq(waitRun.errorCode, "provider_limit_wait"),
+      ...(input.quotaScope !== undefined
+        ? [sql`${waitRun.resultJson} #>> '{providerLimitWait,quotaScope}' is not distinct from ${input.quotaScope}::text`]
+        : []),
     ));
   let released = candidates;
   if (input.grantIds) {

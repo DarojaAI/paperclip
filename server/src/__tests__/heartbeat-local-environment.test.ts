@@ -10,6 +10,7 @@ import {
   createDb,
   environmentLeases,
   environments,
+  heartbeatRuns,
 } from "@paperclipai/db";
 import {
   getEmbeddedPostgresTestSupport,
@@ -108,6 +109,61 @@ describeEmbeddedPostgres("heartbeat local environment lifecycle", () => {
     } else {
       process.env.PAPERCLIP_AGENT_JWT_SECRET = previousAgentJwtSecret;
     }
+  });
+
+  it("rechecks work parked behind a provider limit once a run succeeds", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Paperclip",
+      issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+      defaultResponsibleUserId: "responsible-user",
+    });
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "ProcessAgent",
+      role: "engineer",
+      status: "idle",
+      adapterType: "process",
+      adapterConfig: { command: process.execPath, args: ["-e", "process.exit(0)"] },
+      runtimeConfig: {},
+      permissions: {},
+    });
+    const [waitRun] = await db.insert(heartbeatRuns).values({
+      companyId, agentId, invocationSource: "assignment", status: "cancelled",
+      errorCode: "provider_limit_wait", finishedAt: new Date(),
+    }).returning();
+    const [parked] = await db.insert(heartbeatRuns).values({
+      companyId, agentId, invocationSource: "assignment", status: "scheduled_retry",
+      retryOfRunId: waitRun!.id, scheduledRetryReason: "ai_connection_pool_wait",
+      scheduledRetryAt: new Date(Date.now() + 24 * 60 * 60_000),
+      // Another task's wake, so the manual run below does not fold into it.
+      contextSnapshot: { taskKey: "parked-task" },
+    }).returning();
+    const [swarmWaitRun] = await db.insert(heartbeatRuns).values({
+      companyId, agentId, invocationSource: "assignment", status: "cancelled",
+      errorCode: "provider_limit_wait", finishedAt: new Date(),
+      resultJson: { providerLimitWait: { quotaScope: "antigravity_cli" } },
+    }).returning();
+    const [parkedSwarm] = await db.insert(heartbeatRuns).values({
+      companyId, agentId, invocationSource: "assignment", status: "scheduled_retry",
+      retryOfRunId: swarmWaitRun!.id, scheduledRetryReason: "ai_connection_pool_wait",
+      scheduledRetryAt: new Date(Date.now() + 24 * 60 * 60_000),
+      contextSnapshot: { taskKey: "parked-swarm" },
+    }).returning();
+
+    const queued = await heartbeat.invoke(agentId, "on_demand", {}, "manual");
+    expect((await waitForRunToFinish(heartbeat, queued!.id))?.status).toBe("succeeded");
+    await heartbeat.drainActiveRunExecutions();
+
+    const [after] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, parked!.id));
+    expect(after!.scheduledRetryAt!.getTime()).toBeLessThanOrEqual(Date.now());
+    const [swarmAfter] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, parkedSwarm!.id));
+    expect(swarmAfter!.scheduledRetryAt!.getTime()).toBeGreaterThan(Date.now());
   });
 
   it("runs work through the default Local environment lease", async () => {

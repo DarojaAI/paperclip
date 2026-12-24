@@ -99,6 +99,8 @@ import type { createHeartbeatRunState, getAdapterSessionCodec } from "./run-stat
 import type { EffectiveRunSessionConfigMetadata } from "./workspaces.js";
 import type { Db, agents } from "@paperclipai/db";
 import { setupCommandFailureResultJson } from "../workspace-setup-command-failure.js";
+import { releaseProviderLimitWaits } from "./provider-limit-wait.js";
+import { runProviderQuotaScope } from "../native-runtime/native-startup-retry.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
 type Agent = typeof agents.$inferSelect;
@@ -850,6 +852,17 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     );
 
     const finalizedRun = persistedRun ?? (await getRun(run.id));
+    // The provider accepted this run, so work parked on an earlier limit rechecks
+    // now instead of at its old reset. The recheck holds it again if still limited.
+    if (outcome === "succeeded") {
+      // A success on one quota says nothing about another, so only its own quota rechecks.
+      const succeededRun = finalizedRun ?? run;
+      await releaseProviderLimitWaits(db, {
+        companyId: run.companyId, agentId: run.agentId, reason: "run_succeeded",
+        quotaScope: runProviderQuotaScope(succeededRun.contextSnapshot, succeededRun.runnerProfileJson),
+      })
+        .catch((err: unknown) => logger.warn({ err, runId: run.id }, "failed to recheck provider limit waits after a successful run"));
+    }
     const settleAgent = () => finalizeAgentStatus(agent.id, outcome, runErrorMessage, {
       keepIdleOnFailure:
         outcome === "failed" &&

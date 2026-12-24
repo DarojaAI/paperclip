@@ -98,6 +98,9 @@ describePostgres("quota-scoped provider limit holds for /swarm", () => {
     const { deferred, deps } = await defer(await seed([rateLimited(5)]), null);
     expect(deferred).toBe(true);
     expect((deps.setRunStatusIfRunning.mock.calls[0] as unknown as [string, string, { error: string }])[2].error).toMatch(/^This agent's provider usage limit/);
+    // Operators can see how to try the provider before the reset.
+    expect((deps.setRunStatusIfRunning.mock.calls[0] as unknown as [string, string, { error: string }])[2].error)
+      .toContain("A manual run of this agent starts now; when a run succeeds, Paperclip rechecks its other held work.");
   });
 
   // Live: a Retry of a swarm started before scopes existed recorded unscoped
