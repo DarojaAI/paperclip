@@ -1195,8 +1195,11 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   let autoPairAttempted = false;
   let latestResultPayload: unknown = null;
   let retryCount = 0;
+  let openerRetryCount = 0;
   let dispatchReported = false;
   const MAX_RETRIES = 2;
+  const MAX_OPENER_RETRIES = 6;
+  const OPENER_RETRY_STEP_MS = 2000;
 
   const reportDispatch = () => {
     if (dispatchReported) return;
@@ -1490,6 +1493,23 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           "stderr",
           `[openclaw-gateway] auto-pairing failed: ${pairResult.reason}\n`,
         );
+      }
+
+      // The gateway rejects a concurrent agent creation while another native
+      // opener for the agent database is pending, and accepts the same request
+      // once that opener settles. The rejection is a response, so no run was
+      // accepted and waiting for the opener is safe.
+      const openerPending =
+        /cannot (?:capture|adopt) another pending (?:native )?opener/i.test(message);
+      if (openerPending && openerRetryCount < MAX_OPENER_RETRIES) {
+        openerRetryCount++;
+        const backoffMs = OPENER_RETRY_STEP_MS * openerRetryCount;
+        await ctx.onLog(
+          "stdout",
+          `[openclaw-gateway] agent opener pending, retry ${openerRetryCount}/${MAX_OPENER_RETRIES} after ${backoffMs}ms\n`,
+        );
+        await new Promise((r) => setTimeout(r, backoffMs));
+        continue;
       }
 
       // Retry transient errors (connection refused, reset, socket hang up)

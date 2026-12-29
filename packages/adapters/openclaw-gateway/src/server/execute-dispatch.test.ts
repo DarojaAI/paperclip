@@ -6,6 +6,7 @@ const websocketState = vi.hoisted(() => ({
   connectionAttempts: 0,
   failConnectAttempts: 0,
   failAgentRequests: 0,
+  openerRejections: 0,
   events: [] as string[],
   messages: [] as string[],
   assistantChunks: [] as Array<{ delta: string; text?: string }>,
@@ -45,6 +46,21 @@ vi.mock("ws", async () => {
         websocketState.failAgentRequests--;
         queueMicrotask(() => {
           this.emit("close", 1006, Buffer.from("ECONNRESET"));
+        });
+        return;
+      }
+      if (request.method === "agent" && websocketState.openerRejections > 0) {
+        websocketState.openerRejections--;
+        queueMicrotask(() => {
+          this.emit("message", JSON.stringify({
+            type: "res",
+            id: request.id,
+            ok: false,
+            error: {
+              code: "UNAVAILABLE",
+              message: "Agent creation cannot capture another pending native opener",
+            },
+          }));
         });
         return;
       }
@@ -117,6 +133,7 @@ describe("openclaw_gateway execute dispatch boundary", () => {
     websocketState.connectionAttempts = 0;
     websocketState.failConnectAttempts = 0;
     websocketState.failAgentRequests = 0;
+    websocketState.openerRejections = 0;
     websocketState.events = [];
     websocketState.messages = [];
     websocketState.assistantChunks = [];
@@ -234,6 +251,45 @@ describe("openclaw_gateway execute dispatch boundary", () => {
     expect(websocketState.connectionAttempts).toBe(2);
     expect(onDispatch).toHaveBeenCalledTimes(1);
     expect(authorityChangeSettled).toBe(true);
+  });
+
+  it("waits for a pending agent opener and retries the agent request", async () => {
+    vi.useFakeTimers();
+    websocketState.openerRejections = 2;
+    const onDispatch = vi.fn();
+    const logs: string[] = [];
+    const resultPromise = execute(createContext({
+      onDispatch,
+      onLog: async (_stream, chunk) => {
+        logs.push(chunk);
+      },
+    }));
+
+    await vi.advanceTimersByTimeAsync(10_000);
+    const result = await resultPromise;
+
+    expect(result).toMatchObject({ exitCode: 0 });
+    expect(websocketState.connectionAttempts).toBe(3);
+    expect(onDispatch).toHaveBeenCalledTimes(1);
+    expect(logs.filter((chunk) => chunk.includes("agent opener pending"))).toHaveLength(2);
+  });
+
+  it("fails the run after the pending opener retries are exhausted", async () => {
+    vi.useFakeTimers();
+    websocketState.openerRejections = 10;
+    const onDispatch = vi.fn();
+    const resultPromise = execute(createContext({ onDispatch }));
+
+    await vi.advanceTimersByTimeAsync(60_000);
+    const result = await resultPromise;
+
+    expect(result).toMatchObject({
+      exitCode: 1,
+      errorCode: "openclaw_gateway_request_failed",
+      errorMessage: "Agent creation cannot capture another pending native opener",
+    });
+    expect(websocketState.connectionAttempts).toBe(7);
+    expect(onDispatch).toHaveBeenCalledTimes(1);
   });
 
   it("does not retry after the remote-work boundary has been crossed", async () => {
