@@ -3490,6 +3490,118 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
     expect(listed[0]?.status).toBe("cancelled");
   });
 
+  it("lists and answers a stored question card whose options are empty", async () => {
+    const { companyId, issueId } = await seedConfirmationIssue("Choice-free ask");
+
+    // `POST /issues/:id/ask` with no choices stored `options: []`, which the
+    // strict payload schema rejects (min 1). One such row used to fail
+    // listForIssue for every card on the issue.
+    const [card] = await db.insert(issueThreadInteractions).values({
+      companyId,
+      issueId,
+      kind: "ask_user_questions",
+      status: "pending",
+      continuationPolicy: "wake_assignee",
+      createdByUserId: "local-board",
+      payload: {
+        version: 1,
+        title: null,
+        questions: [
+          {
+            id: "q1",
+            prompt: "What should I do next?",
+            selectionMode: "single",
+            required: true,
+            allowOther: true,
+            options: [],
+          },
+        ],
+      },
+    }).returning();
+
+    const listed = await interactionsSvc.listForIssue(issueId);
+    expect(listed).toHaveLength(1);
+    expect(listed[0]?.kind).toBe("ask_user_questions");
+    // The option-less question hydrates with the free-text answer option so the
+    // card stays answerable instead of degenerate.
+    expect(listed[0]).toMatchObject({
+      id: card!.id,
+      status: "pending",
+      payload: {
+        questions: [
+          {
+            id: "q1",
+            prompt: "What should I do next?",
+            allowOther: false,
+            options: [{ id: "paperclip_text_answer", freeText: true }],
+          },
+        ],
+      },
+    });
+
+    const answered = await interactionsSvc.answerQuestions(
+      { id: issueId, companyId },
+      card!.id,
+      {
+        answers: [
+          {
+            questionId: "q1",
+            optionIds: ["paperclip_text_answer"],
+            otherText: "Write the tests",
+          },
+        ],
+      },
+      { userId: "local-board" },
+    );
+    expect(answered.status).toBe("answered");
+    expect(answered.result).toMatchObject({
+      version: 1,
+      answers: [
+        {
+          questionId: "q1",
+          optionIds: ["paperclip_text_answer"],
+          otherText: "Write the tests",
+        },
+      ],
+    });
+  });
+
+  it("lets a stored question card whose options are empty be withdrawn", async () => {
+    const { companyId, issueId } = await seedConfirmationIssue("Choice-free withdraw");
+
+    const [card] = await db.insert(issueThreadInteractions).values({
+      companyId,
+      issueId,
+      kind: "ask_user_questions",
+      status: "pending",
+      continuationPolicy: "wake_assignee",
+      createdByUserId: "local-board",
+      payload: {
+        version: 1,
+        title: null,
+        questions: [
+          {
+            id: "q1",
+            prompt: "Which column should I drop?",
+            selectionMode: "single",
+            required: true,
+            allowOther: true,
+            options: [],
+          },
+        ],
+      },
+    }).returning();
+
+    const withdrawn = await interactionsSvc.withdrawInteraction(
+      { id: issueId, companyId },
+      card!.id,
+      {},
+      { userId: "local-board" },
+    );
+    expect(withdrawn.status).toBe("cancelled");
+    expect(withdrawn.result).toMatchObject({ outcome: "withdrawn" });
+  });
+
   it("reads an old authorization target and saves follow-up comments without resolving the request", async () => {
     const { companyId, issueId } = await seedConfirmationIssue("Saved authorization target");
     const key = `connection:https://mcp.example.test/${"connection/".repeat(25)}:user:local-board`;

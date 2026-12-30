@@ -1540,6 +1540,23 @@ export const askUserQuestionsQuestionSchema = z.object({
   options: z.array(askUserQuestionsQuestionOptionSchema).min(1).max(129),
 });
 
+/**
+ * Canonical option for a question that only accepts a written answer. It is the
+ * same sentinel the question-set projection uses for `answerMode: "text"`.
+ */
+export const askUserQuestionsFreeTextAnswerOption = {
+  id: "paperclip_text_answer",
+  label: "Type an answer",
+  freeText: true,
+} as const;
+
+// Historical rows can carry `options: []` (for example, an `/ask` request made
+// with no choices). They must still hydrate so one bad row cannot break the
+// whole interaction list; new writes keep the strict schema above.
+export const storedAskUserQuestionsQuestionSchema = askUserQuestionsQuestionSchema.extend({
+  options: z.array(askUserQuestionsQuestionOptionSchema).min(0).max(129).default([]),
+});
+
 const paperclipQuestionOptionSchema = z.object({
   id: maxStringLength(z.string().min(1), 160),
   label: maxStringLength(z.string().min(1), 1000),
@@ -1681,50 +1698,64 @@ const askUserQuestionsPayloadFields = {
   runtimeRequestId: z.string().trim().min(1).max(255).nullable().optional(),
 };
 
-export const askUserQuestionsPayloadSchema = z
-  .object(askUserQuestionsPayloadFields)
-  .superRefine((value, ctx) => {
-    const seenQuestionIds = new Set<string>();
-    for (const [questionIndex, question] of value.questions.entries()) {
-      if (seenQuestionIds.has(question.id)) {
+const askUserQuestionsPayloadBodySchema = z.object(askUserQuestionsPayloadFields);
+
+const storedAskUserQuestionsPayloadBodySchema = z.object({
+  ...askUserQuestionsPayloadFields,
+  questions: z.array(storedAskUserQuestionsQuestionSchema).min(1).max(64),
+});
+
+function refineAskUserQuestionsPayload(
+  value: z.infer<typeof askUserQuestionsPayloadBodySchema>,
+  ctx: z.RefinementCtx,
+) {
+  const seenQuestionIds = new Set<string>();
+  for (const [questionIndex, question] of value.questions.entries()) {
+    if (seenQuestionIds.has(question.id)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "Question ids must be unique within one interaction",
+        path: ["questions", questionIndex, "id"],
+      });
+    }
+    seenQuestionIds.add(question.id);
+
+    const seenOptionIds = new Set<string>();
+    let freeTextOptionCount = 0;
+    for (const [optionIndex, option] of question.options.entries()) {
+      if (seenOptionIds.has(option.id)) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
-          message: "Question ids must be unique within one interaction",
-          path: ["questions", questionIndex, "id"],
+          message: "Option ids must be unique within one question",
+          path: ["questions", questionIndex, "options", optionIndex, "id"],
         });
       }
-      seenQuestionIds.add(question.id);
-
-      const seenOptionIds = new Set<string>();
-      let freeTextOptionCount = 0;
-      for (const [optionIndex, option] of question.options.entries()) {
-        if (seenOptionIds.has(option.id)) {
+      seenOptionIds.add(option.id);
+      if (option.freeText) {
+        freeTextOptionCount += 1;
+        if (freeTextOptionCount > 1) {
           ctx.addIssue({
             code: z.ZodIssueCode.custom,
-            message: "Option ids must be unique within one question",
-            path: ["questions", questionIndex, "options", optionIndex, "id"],
+            message: "A question may declare at most one free-text option",
+            path: [
+              "questions",
+              questionIndex,
+              "options",
+              optionIndex,
+              "freeText",
+            ],
           });
-        }
-        seenOptionIds.add(option.id);
-        if (option.freeText) {
-          freeTextOptionCount += 1;
-          if (freeTextOptionCount > 1) {
-            ctx.addIssue({
-              code: z.ZodIssueCode.custom,
-              message: "A question may declare at most one free-text option",
-              path: [
-                "questions",
-                questionIndex,
-                "options",
-                optionIndex,
-                "freeText",
-              ],
-            });
-          }
         }
       }
     }
-  });
+  }
+}
+
+export const askUserQuestionsPayloadSchema = askUserQuestionsPayloadBodySchema
+  .superRefine(refineAskUserQuestionsPayload);
+
+export const storedAskUserQuestionsPayloadSchema = storedAskUserQuestionsPayloadBodySchema
+  .superRefine(refineAskUserQuestionsPayload);
 
 export const askUserQuestionsAnswerSchema = z.object({
   questionId: z.string().trim().min(1).max(160),

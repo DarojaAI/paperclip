@@ -109,7 +109,8 @@ import type {
 } from "@paperclipai/shared";
 import {
   acceptIssueThreadInteractionSchema,
-  askUserQuestionsPayloadSchema,
+  askUserQuestionsFreeTextAnswerOption,
+  storedAskUserQuestionsPayloadSchema,
   ONBOARDING_WELCOME_CHOICE_KEY_PREFIX,
   onboardingWelcomeQuestionPayload,
   askUserQuestionsResultSchema,
@@ -767,6 +768,36 @@ const storedRequestConfirmationPayloadSchema = requestConfirmationPayloadSchema.
   ]).nullable().optional(),
 });
 
+type StoredAskUserQuestionsPayload = z.infer<typeof storedAskUserQuestionsPayloadSchema>;
+
+/**
+ * Older `/ask` requests without choices stored `options: []`, which the strict
+ * shared payload schema rejects (min 1). `listForIssue` hydrates every row, so
+ * one such row returned 400 for the whole issue's interaction list. Read those
+ * rows back with the stored schema and, when a question offers nothing to
+ * select, give it the free-text answer option a new question carries so the
+ * card stays answerable instead of degenerate.
+ */
+function repairStoredAskUserQuestionsPayload(
+  payload: StoredAskUserQuestionsPayload,
+): AskUserQuestionsInteraction["payload"] {
+  if (payload.questions.every((question) => question.options.length > 0)) {
+    return payload;
+  }
+  return {
+    ...payload,
+    questions: payload.questions.map((question) =>
+      question.options.length > 0
+        ? question
+        : {
+            ...question,
+            allowOther: false,
+            options: [{ ...askUserQuestionsFreeTextAnswerOption }],
+          },
+    ),
+  };
+}
+
 function hydrateInteractionForIssue(
   row: IssueThreadInteractionRow,
   issue?: { status: string },
@@ -845,17 +876,19 @@ function hydrateInteraction(
           row,
         ),
       } satisfies SuggestTasksInteraction;
-    case "ask_user_questions":
+    case "ask_user_questions": {
+      const payload = storedAskUserQuestionsPayloadSchema.parse(row.payload);
       return {
         ...base,
         kind: "ask_user_questions",
-        payload: askUserQuestionsPayloadSchema.parse(row.payload),
+        payload: repairStoredAskUserQuestionsPayload(payload),
         result: parseStoredInteractionResult(
           askUserQuestionsResultSchema,
           row.result,
           row,
         ),
       } satisfies AskUserQuestionsInteraction;
+    }
     case "request_confirmation": {
       const payload = storedRequestConfirmationPayloadSchema.parse(row.payload);
       return {

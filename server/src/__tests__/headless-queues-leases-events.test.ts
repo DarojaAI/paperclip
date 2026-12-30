@@ -38,6 +38,7 @@ import {
   type Db,
 } from "@paperclipai/db";
 import {
+  askUserQuestionsPayloadSchema,
   type BoardEventView,
   type HeadlessIssueView,
   type InteractionView,
@@ -2086,5 +2087,109 @@ describeEmbeddedPostgres("headless queues, fenced leases, events & interactions"
       existsAc.abort();
       await Promise.all([claimOnlyDone, existsReaderDone]);
     }
+  });
+
+  it("12. stores a choice-free /ask question as a free-text card that lists and answers", async () => {
+    const { company, channel, agent } = await seedCompanyAndChannel("ask-free-text");
+    const task = await seedTask(company.id, company.issuePrefix, {
+      title: "Choice-free ask",
+      channelId: channel.id,
+    });
+    const claimRes = await fetch(
+      `${baseUrl}/api/companies/${company.id}/tasks/claim`,
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-test-actor-type": "agent",
+          "x-test-agent-id": agent.id,
+          "x-test-company-id": company.id,
+        },
+        body: JSON.stringify({ ready: true, channel: "ask-free-text" }),
+      },
+    );
+    expect(claimRes.status).toBe(200);
+    const claim = (await claimRes.json()) as TaskClaimView;
+
+    // No `choices`: the old code stored `options: []`, which failed hydration.
+    const askRes = await fetch(`${baseUrl}/api/issues/${task.id}/ask`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-test-actor-type": "agent",
+        "x-test-agent-id": agent.id,
+        "x-test-company-id": company.id,
+        "x-paperclip-claim-token": claim.claimToken,
+      },
+      body: JSON.stringify({
+        question: "What should I do next?",
+        claimToken: claim.claimToken,
+      }),
+    });
+    expect(askRes.status).toBe(200);
+    const interaction = (await askRes.json()) as InteractionView;
+    expect(interaction.status).toBe("pending");
+
+    const [row] = await db
+      .select()
+      .from(issueThreadInteractions)
+      .where(eq(issueThreadInteractions.id, interaction.id));
+    expect(row).toBeTruthy();
+    // The stored payload now satisfies the strict schema new writes must meet:
+    // the free-text answer option replaces the empty options list.
+    expect(askUserQuestionsPayloadSchema.safeParse(row!.payload).success).toBe(true);
+    expect(row!.payload).toMatchObject({
+      questions: [
+        {
+          id: "q1",
+          allowOther: false,
+          options: [
+            { id: "paperclip_text_answer", label: "Type an answer", freeText: true },
+          ],
+        },
+      ],
+    });
+
+    const interactions = issueThreadInteractionService(db);
+    const listed = await interactions.listForIssue(task.id);
+    expect(listed).toHaveLength(1);
+    expect(listed[0]).toMatchObject({
+      id: interaction.id,
+      kind: "ask_user_questions",
+      payload: {
+        questions: [
+          {
+            id: "q1",
+            prompt: "What should I do next?",
+            options: [{ id: "paperclip_text_answer", freeText: true }],
+          },
+        ],
+      },
+    });
+
+    const answered = await interactions.answerQuestions(
+      { id: task.id, companyId: company.id },
+      interaction.id,
+      {
+        answers: [
+          {
+            questionId: "q1",
+            optionIds: ["paperclip_text_answer"],
+            otherText: "Run the release",
+          },
+        ],
+      },
+      { userId: "board-user" },
+    );
+    expect(answered.status).toBe("answered");
+    expect(answered.result).toMatchObject({
+      answers: [
+        {
+          questionId: "q1",
+          optionIds: ["paperclip_text_answer"],
+          otherText: "Run the release",
+        },
+      ],
+    });
   });
 });
