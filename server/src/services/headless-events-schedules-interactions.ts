@@ -15,6 +15,8 @@ import {
   scheduledBoardPosts,
 } from "@paperclipai/db";
 import {
+  askUserQuestionsFreeTextAnswerOption,
+  askUserQuestionsPayloadSchema,
   deriveAgentUrlKey,
   isUuidLike,
   normalizeChannelPath,
@@ -299,7 +301,14 @@ export async function askOnIssue(
       (isClaimedPoolTask || isUnassignedTask ? "requeue_on_resolve" : "wake_assignee");
     const resolverPolicy = input.humanOnly ? "human_only" : "anyone";
 
-    const payload: AskUserQuestionsPayload = {
+    const choiceOptions = (input.choices ?? []).map((choice, idx) => ({
+      id: `opt_${idx + 1}`,
+      label: choice,
+    }));
+    // A question with `options: []` fails the stored payload schema and used to
+    // break hydration for every interaction on the issue. A choice-free ask gets
+    // the canonical free-text answer option so it reads back and can be answered.
+    const payload: AskUserQuestionsPayload = askUserQuestionsPayloadSchema.parse({
       version: 1,
       title: null,
       questions: [
@@ -308,14 +317,14 @@ export async function askOnIssue(
           prompt: input.question,
           selectionMode: "single",
           required: true,
-          allowOther: true,
-          options: (input.choices ?? []).map((choice, idx) => ({
-            id: `opt_${idx + 1}`,
-            label: choice,
-          })),
+          allowOther: choiceOptions.length > 0,
+          options:
+            choiceOptions.length > 0
+              ? choiceOptions
+              : [{ ...askUserQuestionsFreeTextAnswerOption }],
         },
       ],
-    };
+    });
 
     const [comment] = await tx
       .insert(issueComments)
